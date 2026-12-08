@@ -1,0 +1,44 @@
+{
+  "name": "@vvittgenstein/agent-wrapped",
+  "version": "1.0.0",
+  "description": "Fast native Rust year-in-review usage card generator for Claude Code, Codex, and Antigravity on Windows x64",
+  "license": "MIT",
+  "author": "VVittgenstein",
+  "type": "module",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "agent-wrapped": "bin/agent-wrapped.mjs"
+  },
+  "files": [
+    "bin/agent-wrapped.mjs",
+    "vendor/agent-wrapped.exe",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VVittgenstein/agent-wrapped.git"
+  },
+  "homepage": "https://github.com/VVittgenstein/agent-wrapped#readme",
+  "bugs": {
+    "url": "https://github.com/VVittgenstein/agent-wrapped/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "antigravity",
+    "gemini",
+    "wrapped",
+    "ai-agent",
+    "usage-stats"
+  ]
+}

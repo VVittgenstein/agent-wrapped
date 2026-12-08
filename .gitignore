@@ -1,0 +1,23 @@
+# Build outputs and package caches
+/target/
+/node_modules/
+/wrapped-output/
+*.tgz
+
+# Native debug symbols (keep vendor/agent-wrapped.exe tracked for npm packaging)
+/vendor/*.pdb
+!/vendor/agent-wrapped.exe
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.py[od]
+
+# Credentials and local environment files
+.env
+.env.*
+.npmrc
+
+# OS metadata
+.DS_Store
+Thumbs.db
