@@ -38,8 +38,9 @@ const PREFIX_CLASSIFY_LEN: usize = 256;
 // 1 worker per physical core avoids SMT L2 window eviction & BMI2 port contention during zstd decode
 const MAX_ZSTD_PHYSICAL_WORKERS: usize = 16;
 
-const CACHE_MAGIC: &[u8; 8] = b"CDXWRAP3";
-const CACHE_VERSION: u32 = 3;
+const CACHE_MAGIC: &[u8; 8] = b"CDXWRAP4";
+// Bump when pricing changes because the annual snapshot includes total_cost.
+const CACHE_VERSION: u32 = 4;
 const CACHE_FILENAME: &str = "codex-v1.bin";
 
 pub fn resolve_codex_root(opts: &CollectOptions) -> Option<PathBuf> {
@@ -2155,7 +2156,7 @@ fn lookup_exact_local_pricing(key: &str) -> Option<LocalPricingEntry> {
             long_context: None,
             scope: Request,
         },
-        "gpt-6.2-astra" => LocalPricingEntry {
+        "gpt-6.2-astra" | "gpt-6.3-astra" => LocalPricingEntry {
             base: PricingTier { input: 8.0, cached: 0.4, output: 40.0 },
             long_context: Some(PricingTier { input: 16.0, cached: 0.8, output: 60.0 }),
             scope: Request,
@@ -3368,6 +3369,40 @@ mod tests {
         );
         assert_eq!(get_model_pricing("gpt-6.1", false), None);
         assert_eq!(get_codex_model_display_name("gpt-6.2-astra"), "GPT 6.2 Astra");
+    }
+
+    #[test]
+    fn test_gpt_6_3_astra_request_pricing() {
+        let root = make_temp_codex_dir("astra");
+        let ts = "2026-09-20T12:00:00.000Z";
+        let model = "gpt-6.3-astra";
+        let mut lines = vec![jsonl_line(ts, "turn_context", serde_json::json!({"model": model}))];
+        for input in [272_000, 272_001] {
+            lines.push(jsonl_line(ts, "event_msg", serde_json::json!({
+                "type": "token_count",
+                "info": {"last_token_usage": {
+                    "input_tokens": input,
+                    "cached_input_tokens": 200_000,
+                    "output_tokens": 1_000,
+                    "total_tokens": input + 1_000
+                }}
+            })));
+        }
+        fs::write(root.join("sessions/2026/09/20/astra.jsonl"), lines.join("\n")).unwrap();
+        let opts = CollectOptions {
+            custom_root: Some(root.clone()),
+            no_cache: true,
+            ..Default::default()
+        };
+        let stats = collect_codex_stats(2026, &opts).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(stats.top_models[0].name, "GPT 6.3 Astra");
+        assert!((stats.total_cost - (0.696 + 1.372016)).abs() < 1e-9);
+        assert_eq!(
+            get_model_pricing("openai/gpt-6.3-astra-2026-12-10", true),
+            Some(PricingTier { input: 16.0, cached: 0.8, output: 60.0 })
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "@vvittgenstein/agent-wrapped",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Fast native Rust year-in-review usage card generator for Claude Code, Codex, and Antigravity on Windows x64",
   "license": "MIT",
   "author": "VVittgenstein",
