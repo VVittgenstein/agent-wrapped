@@ -25,12 +25,20 @@ Run directly without global installation:
 npx @vvittgenstein/agent-wrapped
 ```
 
+Add `-t` to generate only the daily token rate chart for up to 360 days.
+
+```powershell
+npx @vvittgenstein/agent-wrapped -t
+```
+
 Or install globally:
 
 ```powershell
 npm install -g @vvittgenstein/agent-wrapped
 agent-wrapped
 ```
+
+After installation, run `agent-wrapped -t` for the same chart.
 
 ## Usage
 
