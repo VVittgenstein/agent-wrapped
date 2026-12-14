@@ -2,8 +2,7 @@ use super::*;
 use crate::common::format_number_compact;
 use crate::dates::{day_number_to_ymd, local_ms};
 use crate::rates::{Chart, LABELS};
-use std::fmt::Write;
-use tiny_skia::{LineCap, LineJoin, PathSegment, Stroke, StrokeDash};
+use tiny_skia::{LineCap, LineJoin, Stroke, StrokeDash};
 
 const LEFT: f32 = 199.0;
 const RIGHT: f32 = 1384.0;
@@ -63,57 +62,7 @@ fn line(sb: &mut SceneBuilder<'_>, points: &[(f32, f32)], hex: u32, dashed: bool
     }
 }
 
-// Preserve the same embedded glyph outlines, stroke dashes and clipping as the native PNG.
-fn vector_scene(sb: &SceneBuilder<'_>, background: u32) -> String {
-    let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {CANVAS_WIDTH} {CANVAS_HEIGHT}" width="{CANVAS_WIDTH}" height="{CANVAS_HEIGHT}"><title>Daily token consumption rate in tokens per second</title><rect width="100%" height="100%" fill="#{background:06x}"/>"##
-    );
-    for cmd in &sb.cmds {
-        let DrawCmd::FillPath {
-            path, color, rule, ..
-        } = cmd
-        else {
-            continue;
-        };
-        let c = color.to_color_u8();
-        let fill = if matches!(rule, FillRule::EvenOdd) {
-            "evenodd"
-        } else {
-            "nonzero"
-        };
-        let _ = write!(
-            svg,
-            r##"<path fill="#{:02x}{:02x}{:02x}" fill-opacity="{:.3}" fill-rule="{fill}" d=""##,
-            c.red(),
-            c.green(),
-            c.blue(),
-            color.alpha()
-        );
-        for segment in path.segments() {
-            let _ = match segment {
-                PathSegment::MoveTo(p) => write!(svg, "M{:.2} {:.2}", p.x, p.y),
-                PathSegment::LineTo(p) => write!(svg, "L{:.2} {:.2}", p.x, p.y),
-                PathSegment::QuadTo(a, b) => {
-                    write!(svg, "Q{:.2} {:.2} {:.2} {:.2}", a.x, a.y, b.x, b.y)
-                }
-                PathSegment::CubicTo(a, b, c) => write!(
-                    svg,
-                    "C{:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
-                    a.x, a.y, b.x, b.y, c.x, c.y
-                ),
-                PathSegment::Close => write!(svg, "Z"),
-            };
-        }
-        svg.push_str("\"/>\n");
-    }
-    svg.push_str("</svg>\n");
-    svg
-}
-
-pub(crate) fn render_rate(
-    chart: &Chart,
-    svg: bool,
-) -> Result<(RenderedCard, Option<String>), String> {
+pub(crate) fn render_rate(chart: &Chart) -> Result<RenderedCard, String> {
     let pal = palette_for(CardKind::Codex);
     let colors = [
         pal.accent_primary,
@@ -395,6 +344,5 @@ pub(crate) fn render_rate(
         0.0,
         pal.text_muted,
     );
-    let vector = svg.then(|| vector_scene(&sb, pal.background));
-    Ok((rasterize(sb, &pal)?, vector))
+    rasterize(sb, &pal)
 }

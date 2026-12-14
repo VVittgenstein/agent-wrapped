@@ -3772,13 +3772,7 @@ fn js_math_round_nonneg(x: f64) -> i64 {
     }
 }
 
-pub(crate) fn collect_rates(year: i32, opts: &CollectOptions, now: i64)
-    -> (crate::rates::Usage, std::collections::BTreeSet<i64>)
-{
-    let paths = get_claude_paths(opts);
-    let (usage, _) = collect_usage_and_projects(
-        year, &paths.project_roots, &paths.history_path, opts.effective_cache_dir().as_deref(), now,
-    );
+fn rate_hints(year: i32, now: i64, paths: &ClaudePaths) -> std::collections::BTreeSet<i64> {
     // Activity is evidence of a missing day, never a substitute for deduplicated token counts.
     let calendar = load_stats_cache(&paths.stats_cache_path);
     let mut hints: std::collections::BTreeSet<i64> = calendar.daily_activity.iter().filter_map(|row| row.date.as_deref())
@@ -3799,20 +3793,33 @@ pub(crate) fn collect_rates(year: i32, opts: &CollectOptions, now: i64)
             }
         }
     }
-    (usage.rates, hints)
+    hints
 }
 
 pub fn collect_cc_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCardStats, String> {
+    collect_with_rates(year, opts, None)
+}
+
+pub(crate) fn collect_with_rates(
+    year: i32,
+    opts: &CollectOptions,
+    output: Option<&mut crate::rates::ClientRates>,
+) -> Result<UnifiedCardStats, String> {
     let paths = get_claude_paths(opts);
     let cache_dir = opts.effective_cache_dir();
 
-    let (usage_summary, total_projects) = collect_usage_and_projects(
+    let until = if output.is_some() { opts.effective_now_ms() } else { i64::MAX };
+    let (mut usage_summary, total_projects) = collect_usage_and_projects(
         year,
         &paths.project_roots,
         &paths.history_path,
         cache_dir.as_deref(),
-        i64::MAX,
+        until,
     );
+    if let Some(out) = output {
+        out.usage = std::mem::take(&mut usage_summary.rates);
+        out.hints = rate_hints(year, until, &paths);
+    }
 
     // Only read stats-cache.json when raw logs lack any primary aggregate (saves file I/O + JSON parse on 100% of active years!)
     let needs_stats_cache = usage_summary.total_sessions == 0

@@ -9,7 +9,7 @@ Fast native Rust year-in-review usage card generator for **Claude Code**, **Code
 - **Single Command for Three Coding Agents**: Run `agent-wrapped` once (`npx @vvittgenstein/agent-wrapped`) to scan `~/.claude`, `~/.codex`, and `~/.gemini` concurrently in native Rust.
 - **Graceful Partial Installation Support**: Machines with only 1 or 2 of the supported clients installed (or zero activity for a given client in the target year) skip missing clients cleanly and exit with status code `0`.
 - **High-Resolution PNG Output**: Renders crisp `1500x1400` PNG cards with embedded `IBM Plex Mono` typography to `./wrapped-output/` by default.
-- **Windows `Win+V` Multi-Card Clipboard History**: Automatically ingests all generated cards in `Claude Code -> Codex -> Antigravity` order into Windows `Win+V` Clipboard History via a zero-blocking background helper, leaving the final generated card at the top of the clipboard for immediate `Ctrl+V` pasting.
+- **Windows clipboard history**: A background process copies the Claude Code, Codex and Antigravity cards in order. With `-t`, it copies the token rate chart last. Use `Win+V` to choose a card or `Ctrl+V` to paste the last image.
 - **Portable Baseline x64 with Runtime SIMD Dispatch**: Runs safely on any `win32-x64` processor while dispatching AVX2 and BMI2 fast paths automatically on supported modern CPUs.
 
 ## Requirements
@@ -25,7 +25,7 @@ Run directly without global installation:
 npx @vvittgenstein/agent-wrapped
 ```
 
-Add `-t` to generate only the daily token rate chart for up to 360 days.
+Add `-t` to generate the three annual cards and a daily token rate chart covering up to 360 days.
 
 ```powershell
 npx @vvittgenstein/agent-wrapped -t
@@ -38,7 +38,7 @@ npm install -g @vvittgenstein/agent-wrapped
 agent-wrapped
 ```
 
-After installation, run `agent-wrapped -t` for the same chart.
+After installation, run `agent-wrapped -t` for all four images.
 
 ## Usage
 
@@ -74,18 +74,18 @@ agent-wrapped --json-timings
 
 ```powershell
 npx @vvittgenstein/agent-wrapped -t
-agent-wrapped --token-rate --year 2026 --csv --svg --no-clipboard
+agent-wrapped --token-rate --year 2026 --no-clipboard
 ```
 
-`-t` (or `--token-rate`) generates one 1500x1400 PNG under `wrapped-output/token-rate/`. It uses the same output directory, clipboard, cache and timing options as the annual cards. Add `--csv` for daily counts, elapsed seconds, raw and smoothed rates, weights and coverage, or `--svg` for a vector copy. Both exports require file output. Running without `-t` still generates the annual cards.
+`-t` (or `--token-rate`) adds a 1500x1400 PNG in `wrapped-output/token-rate/` to the annual cards. All four images share one timestamp and use the same scan. Only PNG files are saved. Without `-t`, the command generates the annual cards alone. Clients with no activity are skipped. The chart requires at least one supported model with usage data.
 
 The chart shows daily average consumption in tokens per second for GPT, Claude, Gemini and their sum. Each client supplies its deduplicated usage counters. The model ID determines the series, including Claude calls made in Antigravity. Unidentified models and other model families are excluded.
 
-The chart and CSV cover up to the last 360 calendar days in the selected year, including today or December 31 for a past year. Shorter histories begin on the first recorded day. Totals, peaks and smoothing use only this period. The denominator is the duration of each local day, including daylight saving changes, or elapsed time today.
+The chart covers up to the last 360 calendar days in the selected year, including today or December 31 for a past year. Shorter histories begin on the first recorded day. Totals, peaks and smoothing use only this period. The denominator is the duration of each local day, including daylight saving changes, or elapsed time today.
 
 The curves use a centered three-day weighted mean (25%, 50%, 25%) and a square-root vertical scale labeled in tokens per second. Weights are renormalized at edges, gaps and the first use of each family. The peak is the highest smoothed total. Totals in the summary boxes use the original counts.
 
-Days without usage details are blank. Open circles mark partial totals where Claude activity exists without corresponding usage details. Claude history and the activity calendar provide dates only. A single empty Claude date between two such gaps is marked `inferred_claude_gap` in the CSV. No missing counts are estimated.
+Days without usage details are blank. Open circles mark partial totals where Claude activity exists without corresponding usage details. Claude history and the activity calendar provide dates only. A single empty Claude date between two such gaps also counts as a gap. No missing counts are estimated.
 
 ### Single-Client Subcommands
 

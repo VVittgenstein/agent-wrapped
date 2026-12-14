@@ -1,7 +1,6 @@
-use crate::dates::{day_number_to_ymd, format_date_key, local_ms, ymd_to_day_number};
+use crate::dates::{local_ms, ymd_to_day_number};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 
 const DAY: i64 = 86_400_000;
 const MAX_CHART_DAYS: i64 = 360;
@@ -53,14 +52,21 @@ impl Usage {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ClientRates {
+    pub usage: Usage,
+    pub hints: BTreeSet<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Day {
-    inferred_gap: bool,
     pub number: i64,
+    #[cfg(test)]
     pub seconds: f64,
     pub tokens: [Option<u64>; 4],
     pub raw: [Option<f64>; 4],
     pub smooth: [Option<f64>; 4],
+    #[cfg(test)]
     pub weights: [u8; 3],
 }
 
@@ -93,25 +99,8 @@ fn midnight(day: i64) -> i64 {
     right
 }
 
-pub(crate) fn collect(
-    year: i32,
-    now: i64,
-    opts: [&crate::common::CollectOptions; 3],
-) -> Result<Option<Chart>, String> {
-    let ((cc, hints), (codex, agy)) = rayon::join(
-        || crate::cc::collect_rates(year, opts[0], now),
-        || {
-            rayon::join(
-                || crate::codex::collect_rates(year, opts[1], now),
-                || crate::antigravity::collect_rates(year, opts[2], now),
-            )
-        },
-    );
-    Ok(Chart::build(year, now, [cc, codex?, agy?], hints))
-}
-
 impl Chart {
-    fn build(year: i32, now: i64, sources: [Usage; 3], hints: BTreeSet<i64>) -> Option<Self> {
+    pub(crate) fn build(year: i32, now: i64, sources: [Usage; 3], hints: BTreeSet<i64>) -> Option<Self> {
         let last = local_ms(now)
             .div_euclid(DAY)
             .min(ymd_to_day_number(year, 12, 31));
@@ -160,12 +149,13 @@ impl Chart {
             }
             let raw = tokens.map(|n| n.map(|v| v as f64 / seconds));
             days.push(Day {
-                inferred_gap,
                 number,
+                #[cfg(test)]
                 seconds,
                 tokens,
                 raw,
                 smooth: [None; 4],
+                #[cfg(test)]
                 weights: [0; 3],
             });
         }
@@ -193,7 +183,8 @@ impl Chart {
                     weights[side] = 1;
                 }
             }
-            days[i].weights = weights;
+            #[cfg(test)]
+            { days[i].weights = weights; }
             let denom = weights.iter().sum::<u8>() as f64;
             days[i].smooth = std::array::from_fn(|k| {
                 days[i].raw[k]?;
@@ -213,45 +204,6 @@ impl Chart {
         })
     }
 
-    pub fn csv(&self) -> String {
-        let mut text = String::from("local_date,seconds");
-        for suffix in ["tokens", "tokens_per_s", "smooth_tokens_per_s"] {
-            for name in LABELS {
-                let _ = write!(text, ",{}_{}", name.to_ascii_lowercase(), suffix);
-            }
-        }
-        text.push_str(",previous_weight,center_weight,next_weight,coverage\n");
-        for day in &self.days {
-            let (y, m, d) = day_number_to_ymd(day.number);
-            let _ = write!(text, "{},{}", format_date_key(y, m, d), day.seconds);
-            for count in day.tokens {
-                text.push(',');
-                if let Some(n) = count {
-                    let _ = write!(text, "{n}");
-                }
-            }
-            let denom = day.weights.iter().sum::<u8>();
-            let weights = day
-                .weights
-                .map(|w| (denom > 0).then(|| w as f64 / denom as f64));
-            for v in day.raw.into_iter().chain(day.smooth).chain(weights) {
-                text.push(',');
-                if let Some(n) = v {
-                    let _ = write!(text, "{n:.8}");
-                }
-            }
-            text.push_str(if day.tokens[3].is_none() {
-                ",no_details\n"
-            } else if day.partial() && day.inferred_gap {
-                ",inferred_claude_gap\n"
-            } else if day.partial() {
-                ",missing_claude_details\n"
-            } else {
-                ",observed\n"
-            });
-        }
-        text
-    }
 }
 
 #[cfg(test)]
@@ -304,7 +256,6 @@ mod tests {
         assert_eq!(days[5].weights, [0, 2, 0]);
         assert_eq!(days[6].tokens, [None; 4]);
         assert_eq!(days[7].raw[0], Some(168.0));
-        assert_eq!(chart.csv().lines().count(), 9);
     }
 
     #[test]
@@ -347,7 +298,7 @@ mod tests {
         )
         .unwrap();
         assert!(chart.days[1].partial());
-        assert!(chart.days[1].inferred_gap);
+        assert_eq!(chart.days[1].tokens[1], None);
         assert_eq!(chart.days[3].tokens[1], Some(5));
         assert_eq!(chart.days[3].tokens[3], Some(112));
         assert!(!chart.days[3].partial());
@@ -380,7 +331,6 @@ mod tests {
                 chart.days.iter().filter_map(|d| d.tokens[3]).sum::<u64>(),
                 360
             );
-            assert_eq!(chart.csv().lines().count(), 361);
         }
     }
 

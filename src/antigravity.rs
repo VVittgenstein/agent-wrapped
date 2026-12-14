@@ -333,13 +333,7 @@ pub fn collect_antigravity_stats(
     collect_with_rates(year, opts, None)
 }
 
-pub(crate) fn collect_rates(year: i32, opts: &CollectOptions, now: i64) -> Result<crate::rates::Usage, String> {
-    let mut rates = crate::rates::Usage::default();
-    collect_with_rates(year, opts, Some((&mut rates, now)))?;
-    Ok(rates)
-}
-
-fn collect_with_rates(
+pub(crate) fn collect_with_rates(
     year: i32,
     opts: &CollectOptions,
     rates: Option<(&mut crate::rates::Usage, i64)>,

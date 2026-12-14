@@ -3063,15 +3063,7 @@ pub fn collect_codex_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCa
     collect_with_rates(year, opts, None)
 }
 
-pub(crate) fn collect_rates(year: i32, opts: &CollectOptions, now: i64) -> Result<crate::rates::Usage, String> {
-    let mut rates = crate::rates::Usage::default();
-    let mut opts = opts.clone();
-    opts.reference_now_ms = Some(now);
-    collect_with_rates(year, &opts, Some(&mut rates))?;
-    Ok(rates)
-}
-
-fn collect_with_rates(year: i32, opts: &CollectOptions, mut output: Option<&mut crate::rates::Usage>) -> Result<UnifiedCardStats, String> {
+pub(crate) fn collect_with_rates(year: i32, opts: &CollectOptions, mut output: Option<&mut crate::rates::Usage>) -> Result<UnifiedCardStats, String> {
     let codex_root = resolve_codex_root(opts)
         .ok_or_else(|| "Unable to resolve Codex home directory".to_string())?;
     let now_ms = opts.effective_now_ms();

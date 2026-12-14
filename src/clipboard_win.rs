@@ -687,7 +687,7 @@ fn wait_for_history_commit(watcher: Option<&WinRtHistoryWatcher>, since_publish:
     }
 }
 
-/// Synchronously pushes 1..=3 rendered cards into `Win+V` Clipboard History in order (used by `--sync-clipboard`
+/// Synchronously pushes rendered cards into `Win+V` Clipboard History in order (used by `--sync-clipboard`
 /// and as single-card fast path when `cards.len() == 1 || !is_clipboard_history_enabled()`).
 pub fn push_rendered_cards_in_process(cards: &[&RenderedCard]) -> Result<usize, String> {
     if cards.is_empty() {
@@ -815,7 +815,7 @@ fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 }
 
 /// Spawns `current_exe() --internal-clipboard-push` detached (`CREATE_NO_WINDOW`) via an anonymous stdin RAM pipe,
-/// writing `[u32 count][u32 png_len, png_bytes]...` in `[Cc, Codex, Antigravity]` order and returning immediately.
+/// writing `[u32 count][u32 png_len, png_bytes]...` in supplied order and returning immediately.
 pub fn spawn_background_clipboard_pusher(cards: &[&RenderedCard]) -> Result<(), String> {
     if cards.is_empty() {
         return Ok(());
@@ -1103,6 +1103,9 @@ mod tests {
         assert_eq!(unpacked.len(), 2);
         assert_eq!(unpacked[0], png_bytes);
         assert_eq!(unpacked[1], vec![1, 2, 3, 4, 5]);
+
+        let batch = encode_clipboard_ipc_payload(&[&c1, &c2, &c1, &c2]);
+        assert_eq!(decode_clipboard_ipc_payload(&batch).unwrap(), [unpacked.clone(), unpacked].concat());
 
         assert!(decode_clipboard_ipc_payload(&0u32.to_le_bytes()).is_err());
         assert!(decode_clipboard_ipc_payload(&99u32.to_le_bytes()).is_err());

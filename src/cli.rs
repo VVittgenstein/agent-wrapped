@@ -730,7 +730,7 @@ fn print_all_help(out_buf: &mut dyn Write) {
     let _ = writeln!(out_buf, "OPTIONS:");
     let _ = writeln!(
         out_buf,
-        "  -t, --token-rate      Daily token rate chart only (up to 360 days, 3-day weighted mean)\n  --csv                 Also save daily counts, rates and weights with -t\n  --svg                 Also save a vector chart with -t"
+        "  -t, --token-rate      Add the daily token rate PNG to the annual cards (up to 360 days)"
     );
     let _ = writeln!(
         out_buf,
@@ -785,8 +785,6 @@ fn run_all_parallel_with_env(
     let mut sync_clipboard = false;
     let mut json_timings = false;
     let mut token_rate = false;
-    let mut csv = false;
-    let mut svg = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -837,8 +835,6 @@ fn run_all_parallel_with_env(
             "--sync-clipboard" => sync_clipboard = true,
             "--json-timings" => json_timings = true,
             "-t" | "--token-rate" => token_rate = true,
-            "--csv" => csv = true,
-            "--svg" => svg = true,
             other => {
                 if let Some(rest) = other.strip_prefix("--year=") {
                     match parse_year_value(rest) {
@@ -874,10 +870,6 @@ fn run_all_parallel_with_env(
         i += 1;
     }
 
-    if (csv || svg) && (!token_rate || no_save) {
-        let _ = writeln!(err_buf, "--csv and --svg require -t with file output enabled");
-        return ExitCode::FAILURE;
-    }
     let mut cc_opts = env.cc_opts.clone();
     let mut codex_opts = env.codex_opts.clone();
     let mut agy_opts = env.agy_opts.clone();
@@ -888,6 +880,11 @@ fn run_all_parallel_with_env(
     }
 
     let now_ms = cc_opts.effective_now_ms();
+    if token_rate {
+        for opts in [&mut cc_opts, &mut codex_opts, &mut agy_opts] {
+            opts.reference_now_ms = Some(now_ms);
+        }
+    }
     let now_local_ymd = utc_ms_to_local_ymd(now_ms);
     let year = year_arg.unwrap_or(now_local_ymd.0);
 
@@ -941,21 +938,24 @@ fn run_all_parallel_with_env(
         (CardKind::Codex, &codex_opts),
         (CardKind::Antigravity, &agy_opts),
     ];
-    let results: Vec<(ToolRunOutcome, Option<RenderedCard>, Option<UnifiedCardStats>)> = if token_rate {
+    let mut daily: [crate::rates::ClientRates; 3] = Default::default();
+    // Indexed parallel iteration preserves clipboard order regardless of completion time.
+    let mut results: Vec<_> = tasks
+        .par_iter()
+        .zip(daily.par_iter_mut())
+        .map(|(&(kind, opts), rates)| {
+            let out_dir = (!no_save).then(|| out_root.join(kind.key()));
+            execute_one_card(
+                kind, year, opts, now_local_ymd, out_dir.as_deref(), &stamp,
+                token_rate.then_some(rates),
+            )
+        })
+        .collect();
+    if token_rate {
         let dir = (!no_save).then(|| out_root.join("token-rate"));
-        let (outcome, card) = execute_rate_chart(
-            year, now_ms, [&cc_opts, &codex_opts, &agy_opts], dir.as_deref(), &stamp, csv, svg,
-        );
-        vec![(outcome, card, None)]
-    } else {
-        tasks
-            .par_iter()
-            .map(|&(kind, opts)| {
-                let out_dir = (!no_save).then(|| out_root.join(kind.key()));
-                execute_one_card(kind, year, opts, now_local_ymd, out_dir.as_deref(), &stamp)
-            })
-            .collect()
-    };
+        let (outcome, card) = execute_rate_chart(year, now_ms, daily, dir.as_deref(), &stamp);
+        results.push((outcome, card, None));
+    }
 
     let succeeded_cards: Vec<&RenderedCard> = results
         .iter()
@@ -1156,15 +1156,15 @@ fn run_all_parallel_with_env(
 
 fn execute_rate_chart(
     year: i32,
-    now: i64,
-    inputs: [&CollectOptions; 3],
+    now_ms: i64,
+    [cc, codex, agy]: [crate::rates::ClientRates; 3],
     dir: Option<&Path>,
     stamp: &str,
-    csv: bool,
-    svg: bool,
 ) -> (ToolRunOutcome, Option<RenderedCard>) {
     let start = Instant::now();
-    let result = crate::rates::collect(year, now, inputs);
+    let chart = crate::rates::Chart::build(
+        year, now_ms, [cc.usage, codex.usage, agy.usage], cc.hints,
+    );
     let mut outcome = ToolRunOutcome {
         key: "token-rate",
         name: "Token Rate",
@@ -1176,22 +1176,15 @@ fn execute_rate_chart(
         render_ms: 0.0,
         write_ms: 0.0,
     };
-    let chart = match result {
-        Ok(Some(chart)) => chart,
-        Ok(None) => {
-            outcome.outcome_kind = OutcomeKind::SkippedNoActivity;
-            outcome.status = format!("No GPT, Claude or Gemini token records for {year}");
-            return (outcome, None);
-        }
-        Err(err) => {
-            outcome.status = err;
-            return (outcome, None);
-        }
+    let Some(chart) = chart else {
+        outcome.outcome_kind = OutcomeKind::SkippedNoActivity;
+        outcome.status = format!("No GPT, Claude or Gemini token records for {year}");
+        return (outcome, None);
     };
     let render = Instant::now();
-    let image = crate::render::render_rate(&chart, svg);
+    let image = crate::render::render_rate(&chart);
     outcome.render_ms = render.elapsed().as_secs_f64() * 1000.0;
-    let (card, vector) = match image {
+    let card = match image {
         Ok(image) => image,
         Err(err) => {
             outcome.status = err;
@@ -1202,14 +1195,7 @@ fn execute_rate_chart(
     if let Some(dir) = dir {
         let write = Instant::now();
         let path = dir.join(format!("token-rate_{year}_{stamp}.png"));
-        let save = || -> io::Result<()> {
-            fs::create_dir_all(dir)?;
-            fs::write(&path, &card.png)?;
-            if csv { fs::write(path.with_extension("csv"), chart.csv())?; }
-            if let Some(data) = vector { fs::write(path.with_extension("svg"), data)?; }
-            Ok(())
-        };
-        let saved = save();
+        let saved = fs::create_dir_all(dir).and_then(|_| fs::write(&path, &card.png));
         outcome.write_ms = write.elapsed().as_secs_f64() * 1000.0;
         if let Err(err) = saved {
             outcome.status = format!("{}: {err}", path.display());
@@ -1229,6 +1215,7 @@ fn execute_one_card(
     now_local_ymd: (i32, u32, u32),
     out_dir: Option<&Path>,
     stamp: &str,
+    daily: Option<&mut crate::rates::ClientRates>,
 ) -> (
     ToolRunOutcome,
     Option<RenderedCard>,
@@ -1259,9 +1246,11 @@ fn execute_one_card(
 
     let t_col = Instant::now();
     let stats_res = match kind {
-        CardKind::Cc => collect_cc_stats(year, opts),
-        CardKind::Codex => collect_codex_stats(year, opts),
-        CardKind::Antigravity => collect_antigravity_stats(year, opts),
+        CardKind::Cc => crate::cc::collect_with_rates(year, opts, daily),
+        CardKind::Codex => crate::codex::collect_with_rates(year, opts, daily.map(|d| &mut d.usage)),
+        CardKind::Antigravity => crate::antigravity::collect_with_rates(
+            year, opts, daily.map(|d| (&mut d.usage, opts.effective_now_ms())),
+        ),
     };
     let collect_ms = t_col.elapsed().as_secs_f64() * 1000.0;
 
@@ -1495,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_mode_uses_one_chart_and_same_counters_with_or_without_cache() {
+    fn rate_flag_appends_one_png_after_annual_cards_with_or_without_cache() {
         let sb = TempDir::new("rate");
         let root = sb.path();
         let opts = |name: &str| CollectOptions {
@@ -1519,28 +1508,45 @@ mod tests {
         seed_cc_fixture(&root.join("cc"));
         seed_codex_fixture(&root.join("codex"));
         seed_agy_fixture(&root.join("agy"));
-        let base = root.join("out/token-rate/token-rate_2026_test");
+        let opts = ["--stamp", "test", "--json-timings", "--no-clipboard"];
+        let (code, text) = run(&opts);
+        assert_eq!(code, ExitCode::SUCCESS, "{text}");
+        let baseline: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(baseline["cards"].as_array().unwrap().len(), 3);
+        assert!(!root.join("out/token-rate").exists());
+        let read_card = |key: &str| {
+            let stem = if key == "token-rate" { key.to_owned() } else { format!("{key}-wrapped") };
+            let dir = root.join("out").join(key);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            fs::read(dir.join(format!("{stem}_2026_test.png"))).unwrap()
+        };
+        let clients = ["cc", "codex", "antigravity"];
+        let originals = clients.map(read_card);
         let mut prior = None;
         for flag in ["-t", "--token-rate", "-t"] {
-            let mut args = vec![flag, "--stamp", "test", "--csv", "--svg", "--json-timings", "--no-clipboard"];
+            let mut args = opts.to_vec();
+            args.push(flag);
             if flag == "--token-rate" { args.push("--no-cache"); }
             let (code, text) = run(&args);
             assert_eq!(code, ExitCode::SUCCESS, "{text}");
             let report: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(report["cards"].as_array().unwrap().len(), 1);
-            assert_eq!(report["cards"][0]["key"], "token-rate");
-            let csv = fs::read_to_string(base.with_extension("csv")).unwrap();
-            assert!(csv.contains(",1100,350,2100,3550,"), "{csv}");
-            let png = fs::read(base.with_extension("png")).unwrap();
+            let keys: Vec<_> = report["cards"].as_array().unwrap().iter()
+                .map(|card| card["key"].as_str().unwrap()).collect();
+            assert_eq!(keys, ["cc", "codex", "antigravity", "token-rate"]);
+            assert_eq!(report["copiedCount"], 0);
+            assert_eq!(clients.map(read_card), originals);
+            let png = read_card("token-rate");
             assert!(png.starts_with(b"\x89PNG"));
-            assert!(fs::read_to_string(base.with_extension("svg")).unwrap().contains("<path"));
             if let Some(ref last) = prior { assert_eq!(&png, last); }
             prior = Some(png);
         }
-        assert_eq!(fs::read_dir(root.join("out")).unwrap().count(), 1);
-        assert_eq!(run(&["--csv"]).0, ExitCode::FAILURE);
-        assert_eq!(run(&["-t","--no-save","--svg"]).0, ExitCode::FAILURE);
-        assert_eq!(run(&["-t","--no-save","--no-clipboard"]).0, ExitCode::SUCCESS);
+        assert_eq!(fs::read_dir(root.join("out")).unwrap().count(), 4);
+        for removed in ["--csv", "--svg"] {
+            assert_eq!(run(&["-t", removed, "--no-clipboard"]).0, ExitCode::FAILURE);
+        }
+        let none = root.join("none");
+        assert_eq!(run(&["-t","--no-save","--no-clipboard","-o",none.to_str().unwrap()]).0, ExitCode::SUCCESS);
+        assert!(!none.exists());
     }
 
     #[test]
