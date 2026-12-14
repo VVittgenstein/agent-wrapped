@@ -62,6 +62,23 @@ agent-wrapped --no-cache
 agent-wrapped --json-timings
 ```
 
+### Daily token rate
+
+```powershell
+npx @vvittgenstein/agent-wrapped -t
+agent-wrapped --token-rate --year 2026 --csv --svg --no-clipboard
+```
+
+`-t` (or `--token-rate`) generates one 1500x1400 PNG under `wrapped-output/token-rate/`. It uses the same output directory, clipboard, cache and timing options as the annual cards. Add `--csv` for daily counts, elapsed seconds, raw and smoothed rates, weights and coverage, or `--svg` for a vector copy. Both exports require file output. Running without `-t` still generates the annual cards.
+
+The chart shows daily average consumption in tokens per second for GPT, Claude, Gemini and their sum. Each client supplies its deduplicated usage counters. The model ID determines the series, including Claude calls made in Antigravity. Unidentified models and other model families are excluded.
+
+The chart and CSV cover up to the last 360 calendar days in the selected year, including today or December 31 for a past year. Shorter histories begin on the first recorded day. Totals, peaks and smoothing use only this period. The denominator is the duration of each local day, including daylight saving changes, or elapsed time today.
+
+The curves use a centered three-day weighted mean (25%, 50%, 25%) and a square-root vertical scale labeled in tokens per second. Weights are renormalized at edges, gaps and the first use of each family. The peak is the highest smoothed total. Totals in the summary boxes use the original counts.
+
+Days without usage details are blank. Open circles mark partial totals where Claude activity exists without corresponding usage details. Claude history and the activity calendar provide dates only. A single empty Claude date between two such gaps is marked `inferred_claude_gap` in the CSV. No missing counts are estimated.
+
 ### Single-Client Subcommands
 
 Generate or inspect a single client directly (`cc`, `codex`, or `antigravity`):

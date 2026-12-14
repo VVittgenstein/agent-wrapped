@@ -236,6 +236,11 @@ fn win32_offset_minutes_at(y: i32, m: u32, d: u32, hh: u16, mm: u16) -> i16 {
 /// Convert UTC epoch milliseconds to local civil date `(year, month, day)`.
 #[inline]
 pub fn utc_ms_to_local_ymd(utc_ms: i64) -> (i32, u32, u32) {
+    day_number_to_ymd(local_ms(utc_ms).div_euclid(86_400_000))
+}
+
+#[inline]
+pub(crate) fn local_ms(utc_ms: i64) -> i64 {
     let tbl = get_tz_table();
     let utc_hour = utc_ms.div_euclid(3_600_000);
     let idx = utc_hour - tbl.start_hour;
@@ -249,9 +254,7 @@ pub fn utc_ms_to_local_ymd(utc_ms: i64) -> (i32, u32, u32) {
         let (y, m, d) = day_number_to_ymd(day_num);
         (win32_offset_minutes_at(y, m, d, hh, mm) as i64) * 60_000
     };
-    let local_ms = utc_ms + offset_ms;
-    let local_day = local_ms.div_euclid(86_400_000);
-    day_number_to_ymd(local_day)
+    utc_ms + offset_ms
 }
 
 /// Fast parser for ISO-8601 timestamps (e.g. `2026-11-20T18:53:10.123Z` or `+00:00` or `-05:00`) -> UTC epoch ms.

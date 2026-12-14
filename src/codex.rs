@@ -1606,6 +1606,10 @@ fn try_borrow_exact_cache<'a>(
 
 #[derive(Serialize, Deserialize)]
 struct CachedYearSnapshot {
+    #[serde(default)]
+    rates: Option<crate::rates::Usage>,
+    #[serde(default)]
+    zone_key: u128,
     year: i32,
     tz_probe: (i32, u32, u32, i32, u32, u32),
     earliest_session_date_ms: Option<i64>,
@@ -1629,6 +1633,7 @@ fn try_fast_verified_snapshot(
     year: i32,
     now_ms: i64,
     codex_root: &Path,
+    rates: Option<&mut crate::rates::Usage>,
 ) -> Option<UnifiedCardStats> {
     let mut r = BinReader {
         buf: cache_bytes,
@@ -1681,6 +1686,13 @@ fn try_fast_verified_snapshot(
     }
 
     // All 2,063+ files verified identical in ~0.1 ms! Recompute dynamic fields (`history.jsonl` + `now_ms`).
+    if let Some(output) = rates {
+        let daily = snap.rates?;
+        if !daily.valid_at(now_ms) || snap.zone_key != crate::rates::zone_key(year) {
+            return None;
+        }
+        *output = daily;
+    }
     let mut stats = snap.base_stats;
     let now_local_ymd = utc_ms_to_local_ymd(now_ms);
     let history_first_ms = read_history_first_prompt_ms(codex_root);
@@ -2513,6 +2525,7 @@ fn compute_stats_from_views<'a>(
     now_ms: i64,
     codex_root: &Path,
     views: Vec<SessionView<'a>>,
+    rates: &mut crate::rates::Usage,
 ) -> (UnifiedCardStats, Option<i64>) {
     let now_local_ymd = utc_ms_to_local_ymd(now_ms);
 
@@ -2772,6 +2785,7 @@ fn compute_stats_from_views<'a>(
 
     for ev in &kept_events {
         let ev_total = ev.total_tokens.max(ev.input_tokens + ev.output_tokens);
+        rates.record(ev.ts_ms, models_by_sym[ev.model_sym as usize], ev_total, now_ms);
 
         total_input_tokens += ev.input_tokens;
         total_cached_input_tokens += ev.cached_input_tokens;
@@ -3046,6 +3060,18 @@ fn compute_stats_from_views<'a>(
 }
 
 pub fn collect_codex_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCardStats, String> {
+    collect_with_rates(year, opts, None)
+}
+
+pub(crate) fn collect_rates(year: i32, opts: &CollectOptions, now: i64) -> Result<crate::rates::Usage, String> {
+    let mut rates = crate::rates::Usage::default();
+    let mut opts = opts.clone();
+    opts.reference_now_ms = Some(now);
+    collect_with_rates(year, &opts, Some(&mut rates))?;
+    Ok(rates)
+}
+
+fn collect_with_rates(year: i32, opts: &CollectOptions, mut output: Option<&mut crate::rates::Usage>) -> Result<UnifiedCardStats, String> {
     let codex_root = resolve_codex_root(opts)
         .ok_or_else(|| "Unable to resolve Codex home directory".to_string())?;
     let now_ms = opts.effective_now_ms();
@@ -3060,13 +3086,16 @@ pub fn collect_codex_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCa
     // 1. O(N) stat-verified snapshot fast path (~3-5 ms for 2,063 files, 0 event deserialization)
     if let Some(ref bytes) = raw_cache_bytes {
         if let Some(fast_stats) =
-            try_fast_verified_snapshot(bytes, &discovered, year, now_ms, &codex_root)
+            try_fast_verified_snapshot(bytes, &discovered, year, now_ms, &codex_root, output.as_deref_mut())
         {
             return Ok(fast_stats);
         }
         // 2. Same files on disk, different requested `--year` (e.g. `--year 2025`): zero-copy borrowed Pass 2
         if let Some((borrowed_views, _)) = try_borrow_exact_cache(bytes, &discovered) {
-            return Ok(compute_stats_from_views(year, now_ms, &codex_root, borrowed_views).0);
+            let mut rates = crate::rates::Usage::default();
+            let (stats, _) = compute_stats_from_views(year, now_ms, &codex_root, borrowed_views, &mut rates);
+            if let Some(out) = output { *out = rates; }
+            return Ok(stats);
         }
     }
 
@@ -3177,12 +3206,16 @@ pub fn collect_codex_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCa
         })
         .collect();
 
+    let mut rates = crate::rates::Usage::default();
     let (stats, earliest_session_date_ms) =
-        compute_stats_from_views(year, now_ms, &codex_root, views);
+        compute_stats_from_views(year, now_ms, &codex_root, views, &mut rates);
+    if let Some(out) = output { *out = rates.clone(); }
 
     if let Some(ref dir) = cache_dir {
         if cache_dirty {
             let snap = CachedYearSnapshot {
+                rates: Some(rates),
+                zone_key: crate::rates::zone_key(year),
                 year,
                 tz_probe: current_tz_probe(year),
                 earliest_session_date_ms,

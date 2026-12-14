@@ -730,6 +730,10 @@ fn print_all_help(out_buf: &mut dyn Write) {
     let _ = writeln!(out_buf, "OPTIONS:");
     let _ = writeln!(
         out_buf,
+        "  -t, --token-rate      Daily token rate chart only (up to 360 days, 3-day weighted mean)\n  --csv                 Also save daily counts, rates and weights with -t\n  --svg                 Also save a vector chart with -t"
+    );
+    let _ = writeln!(
+        out_buf,
         "  --year, -y <YYYY>     Target year (>= 2020, default: current year)"
     );
     let _ = writeln!(
@@ -780,6 +784,9 @@ fn run_all_parallel_with_env(
     let mut no_save = false;
     let mut sync_clipboard = false;
     let mut json_timings = false;
+    let mut token_rate = false;
+    let mut csv = false;
+    let mut svg = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -829,6 +836,9 @@ fn run_all_parallel_with_env(
             "--no-save" => no_save = true,
             "--sync-clipboard" => sync_clipboard = true,
             "--json-timings" => json_timings = true,
+            "-t" | "--token-rate" => token_rate = true,
+            "--csv" => csv = true,
+            "--svg" => svg = true,
             other => {
                 if let Some(rest) = other.strip_prefix("--year=") {
                     match parse_year_value(rest) {
@@ -864,6 +874,10 @@ fn run_all_parallel_with_env(
         i += 1;
     }
 
+    if (csv || svg) && (!token_rate || no_save) {
+        let _ = writeln!(err_buf, "--csv and --svg require -t with file output enabled");
+        return ExitCode::FAILURE;
+    }
     let mut cc_opts = env.cc_opts.clone();
     let mut codex_opts = env.codex_opts.clone();
     let mut agy_opts = env.agy_opts.clone();
@@ -927,24 +941,27 @@ fn run_all_parallel_with_env(
         (CardKind::Codex, &codex_opts),
         (CardKind::Antigravity, &agy_opts),
     ];
-    let results: Vec<(ToolRunOutcome, Option<RenderedCard>, Option<UnifiedCardStats>)> = tasks
-        .par_iter()
-        .map(|&(kind, opts)| {
-            let out_dir = if no_save {
-                None
-            } else {
-                Some(out_root.join(kind.key()))
-            };
-            execute_one_card(kind, year, opts, now_local_ymd, out_dir.as_deref(), &stamp)
-        })
-        .collect();
+    let results: Vec<(ToolRunOutcome, Option<RenderedCard>, Option<UnifiedCardStats>)> = if token_rate {
+        let dir = (!no_save).then(|| out_root.join("token-rate"));
+        let (outcome, card) = execute_rate_chart(
+            year, now_ms, [&cc_opts, &codex_opts, &agy_opts], dir.as_deref(), &stamp, csv, svg,
+        );
+        vec![(outcome, card, None)]
+    } else {
+        tasks
+            .par_iter()
+            .map(|&(kind, opts)| {
+                let out_dir = (!no_save).then(|| out_root.join(kind.key()));
+                execute_one_card(kind, year, opts, now_local_ymd, out_dir.as_deref(), &stamp)
+            })
+            .collect()
+    };
 
-    let succeeded_cards: Vec<(CardKind, &RenderedCard)> = results
+    let succeeded_cards: Vec<&RenderedCard> = results
         .iter()
-        .zip([CardKind::Cc, CardKind::Codex, CardKind::Antigravity])
-        .filter_map(|((outcome, maybe_rendered, _), kind)| {
+        .filter_map(|(outcome, maybe_rendered, _)| {
             if outcome.outcome_kind == OutcomeKind::Generated {
-                maybe_rendered.as_ref().map(|r| (kind, r))
+                maybe_rendered.as_ref()
             } else {
                 None
             }
@@ -957,7 +974,7 @@ fn run_all_parallel_with_env(
 
     if !no_clipboard && !succeeded_cards.is_empty() {
         let cb_t0 = Instant::now();
-        let card_refs: Vec<&RenderedCard> = succeeded_cards.iter().map(|(_, r)| *r).collect();
+        let card_refs = succeeded_cards;
         let history_enabled = card_refs.len() >= 2 && is_clipboard_history_enabled();
 
         if card_refs.len() == 1 || !history_enabled {
@@ -1115,19 +1132,19 @@ fn run_all_parallel_with_env(
         let _ = writeln!(out_buf, "  Output: {}", out_root.display());
     }
     if copied_count > 0 {
-        if let Some((top_kind, _)) = succeeded_cards.last() {
+        if let Some((top, _, _)) = results.iter().rev().find(|(_, card, _)| card.is_some()) {
             if history_multi_used && copied_count >= 2 {
                 let _ = writeln!(
                     out_buf,
                     "  Clipboard: {} ready for Ctrl+V ({} cards added to Win+V Clipboard History)",
-                    top_kind.display_name(),
+                    top.name,
                     copied_count
                 );
             } else {
                 let _ = writeln!(
                     out_buf,
                     "  Clipboard: {} ready for Ctrl+V",
-                    top_kind.display_name()
+                    top.name
                 );
             }
         }
@@ -1135,6 +1152,74 @@ fn run_all_parallel_with_env(
     let _ = writeln!(out_buf);
 
     exit_code
+}
+
+fn execute_rate_chart(
+    year: i32,
+    now: i64,
+    inputs: [&CollectOptions; 3],
+    dir: Option<&Path>,
+    stamp: &str,
+    csv: bool,
+    svg: bool,
+) -> (ToolRunOutcome, Option<RenderedCard>) {
+    let start = Instant::now();
+    let result = crate::rates::collect(year, now, inputs);
+    let mut outcome = ToolRunOutcome {
+        key: "token-rate",
+        name: "Token Rate",
+        outcome_kind: OutcomeKind::Failed,
+        status: String::new(),
+        file_name: None,
+        file_bytes: 0,
+        collect_ms: start.elapsed().as_secs_f64() * 1000.0,
+        render_ms: 0.0,
+        write_ms: 0.0,
+    };
+    let chart = match result {
+        Ok(Some(chart)) => chart,
+        Ok(None) => {
+            outcome.outcome_kind = OutcomeKind::SkippedNoActivity;
+            outcome.status = format!("No GPT, Claude or Gemini token records for {year}");
+            return (outcome, None);
+        }
+        Err(err) => {
+            outcome.status = err;
+            return (outcome, None);
+        }
+    };
+    let render = Instant::now();
+    let image = crate::render::render_rate(&chart, svg);
+    outcome.render_ms = render.elapsed().as_secs_f64() * 1000.0;
+    let (card, vector) = match image {
+        Ok(image) => image,
+        Err(err) => {
+            outcome.status = err;
+            return (outcome, None);
+        }
+    };
+    outcome.file_bytes = card.png.len();
+    if let Some(dir) = dir {
+        let write = Instant::now();
+        let path = dir.join(format!("token-rate_{year}_{stamp}.png"));
+        let save = || -> io::Result<()> {
+            fs::create_dir_all(dir)?;
+            fs::write(&path, &card.png)?;
+            if csv { fs::write(path.with_extension("csv"), chart.csv())?; }
+            if let Some(data) = vector { fs::write(path.with_extension("svg"), data)?; }
+            Ok(())
+        };
+        let saved = save();
+        outcome.write_ms = write.elapsed().as_secs_f64() * 1000.0;
+        if let Err(err) = saved {
+            outcome.status = format!("{}: {err}", path.display());
+            return (outcome, None);
+        }
+        outcome.file_name = Some(path.to_string_lossy().into_owned());
+    }
+    outcome.outcome_kind = OutcomeKind::Generated;
+    outcome.status = format!("{} calendar days", chart.days.len());
+    (outcome, Some(card))
 }
 
 fn execute_one_card(
@@ -1407,6 +1492,55 @@ mod tests {
         let u = r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-10-10T15:00:00Z","content":"hello agy"}"#;
         let p = r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-10-10T15:00:05Z","model":"gemini-4-carbon-high","input_tokens":500,"cache_read_tokens":1500,"output_tokens":100,"tool_calls":[]}"#;
         fs::write(logs.join("transcript.jsonl"), format!("{}\n{}\n", u, p)).unwrap();
+    }
+
+    #[test]
+    fn rate_mode_uses_one_chart_and_same_counters_with_or_without_cache() {
+        let sb = TempDir::new("rate");
+        let root = sb.path();
+        let opts = |name: &str| CollectOptions {
+            custom_root: Some(root.join(name)),
+            cache_dir: Some(root.join("cache")),
+            no_cache: false,
+            reference_now_ms: parse_iso_timestamp_ms(b"2026-10-11T12:00:00Z"),
+        };
+        let env = AllRunEnv {
+            cc_opts: opts("cc"), codex_opts: opts("codex"), agy_opts: opts("agy"),
+            exe_path: None, cwd: root.to_owned(), env_out_dir: Some(root.join("out")),
+        };
+        let run = |args: &[&str]| {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_all_parallel_with_env(&svec(args), &env, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(run(&["-t", "--no-clipboard"]).0, ExitCode::SUCCESS);
+        assert!(!root.join("out").exists());
+        seed_cc_fixture(&root.join("cc"));
+        seed_codex_fixture(&root.join("codex"));
+        seed_agy_fixture(&root.join("agy"));
+        let base = root.join("out/token-rate/token-rate_2026_test");
+        let mut prior = None;
+        for flag in ["-t", "--token-rate", "-t"] {
+            let mut args = vec![flag, "--stamp", "test", "--csv", "--svg", "--json-timings", "--no-clipboard"];
+            if flag == "--token-rate" { args.push("--no-cache"); }
+            let (code, text) = run(&args);
+            assert_eq!(code, ExitCode::SUCCESS, "{text}");
+            let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(report["cards"].as_array().unwrap().len(), 1);
+            assert_eq!(report["cards"][0]["key"], "token-rate");
+            let csv = fs::read_to_string(base.with_extension("csv")).unwrap();
+            assert!(csv.contains(",1100,350,2100,3550,"), "{csv}");
+            let png = fs::read(base.with_extension("png")).unwrap();
+            assert!(png.starts_with(b"\x89PNG"));
+            assert!(fs::read_to_string(base.with_extension("svg")).unwrap().contains("<path"));
+            if let Some(ref last) = prior { assert_eq!(&png, last); }
+            prior = Some(png);
+        }
+        assert_eq!(fs::read_dir(root.join("out")).unwrap().count(), 1);
+        assert_eq!(run(&["--csv"]).0, ExitCode::FAILURE);
+        assert_eq!(run(&["-t","--no-save","--svg"]).0, ExitCode::FAILURE);
+        assert_eq!(run(&["-t","--no-save","--no-clipboard"]).0, ExitCode::SUCCESS);
     }
 
     #[test]

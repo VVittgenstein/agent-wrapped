@@ -330,6 +330,20 @@ pub fn collect_antigravity_stats(
     year: i32,
     opts: &CollectOptions,
 ) -> Result<UnifiedCardStats, String> {
+    collect_with_rates(year, opts, None)
+}
+
+pub(crate) fn collect_rates(year: i32, opts: &CollectOptions, now: i64) -> Result<crate::rates::Usage, String> {
+    let mut rates = crate::rates::Usage::default();
+    collect_with_rates(year, opts, Some((&mut rates, now)))?;
+    Ok(rates)
+}
+
+fn collect_with_rates(
+    year: i32,
+    opts: &CollectOptions,
+    rates: Option<(&mut crate::rates::Usage, i64)>,
+) -> Result<UnifiedCardStats, String> {
     let root = get_antigravity_root_path(opts);
     let now_ms = opts.effective_now_ms();
     let now_local_ymd = utc_ms_to_local_ymd(now_ms);
@@ -901,6 +915,13 @@ pub fn collect_antigravity_stats(
 
     // Stable chronological sort matching JS `events.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))`
     events.sort_unstable_by_key(|e| (e.timestamp_ms, e.seq));
+
+    if let Some((daily, until)) = rates {
+        for ev in &events {
+            daily.record(ev.timestamp_ms, models.get_str(ev.model_id),
+                ev.input_tokens + ev.cache_read_tokens + ev.output_tokens, until);
+        }
+    }
 
     Ok(build_stats_from_events(
         year,

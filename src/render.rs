@@ -14,6 +14,9 @@ use tiny_skia::{
 pub const CANVAS_WIDTH: u32 = 1500;
 pub const CANVAS_HEIGHT: u32 = 1400;
 
+mod rate;
+pub(crate) use rate::render_rate;
+
 const FONT_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
 const FONT_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf");
 const FONT_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Bold.ttf");
@@ -775,31 +778,7 @@ pub fn render_card(
         pal.text_primary,
     );
 
-    let year_str = stats.year.to_string();
-    let (wrapped_w, _, _) = sb.measure_text("wrapped", FontWeight::Medium, 48.0, Some(1.0), 0.0);
-    let (year_w, _, _) = sb.measure_text(&year_str, FontWeight::Bold, 48.0, Some(1.0), 0.0);
-    let year_x = 1436 - year_w;
-    let wrapped_x = year_x - 8 - wrapped_w;
-    sb.add_text(
-        "wrapped",
-        wrapped_x,
-        64,
-        FontWeight::Medium,
-        48.0,
-        Some(1.0),
-        0.0,
-        pal.text_tertiary,
-    );
-    sb.add_text(
-        &year_str,
-        year_x,
-        64,
-        FontWeight::Bold,
-        48.0,
-        Some(1.0),
-        0.0,
-        pal.accent_primary,
-    );
+    draw_year(&mut sb, &pal, stats.year);
 
     // 2. Hero Row (y=168, height=223 due to Weekly card)
     let hero_y = 168;
@@ -1202,7 +1181,21 @@ pub fn render_card(
         pal.text_muted,
     );
 
-    // 7. Parallel band rasterization across 1500x1400
+    rasterize(sb, &pal)
+}
+
+fn draw_year(sb: &mut SceneBuilder<'_>, pal: &CardPalette, year: i32) {
+    let year_str = year.to_string();
+    let (wrapped_w, _, _) = sb.measure_text("wrapped", FontWeight::Medium, 48.0, Some(1.0), 0.0);
+    let (year_w, _, _) = sb.measure_text(&year_str, FontWeight::Bold, 48.0, Some(1.0), 0.0);
+    let year_x = 1436 - year_w;
+    let wrapped_x = year_x - 8 - wrapped_w;
+    sb.add_text("wrapped", wrapped_x, 64, FontWeight::Medium, 48.0, Some(1.0), 0.0, pal.text_tertiary);
+    sb.add_text(&year_str, year_x, 64, FontWeight::Bold, 48.0, Some(1.0), 0.0, pal.accent_primary);
+}
+
+fn rasterize(sb: SceneBuilder<'_>, pal: &CardPalette) -> Result<RenderedCard, String> {
+    let assets = sb.assets;
     let cmds = sb.cmds;
     let bg_rgba = [
         ((pal.background >> 16) & 0xFF) as u8,

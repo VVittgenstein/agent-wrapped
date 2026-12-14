@@ -28,7 +28,7 @@ const CLAUDE_HISTORY_FILENAME: &str = "history.jsonl";
 const SPLIT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const CHUNK_SIZE_BYTES: u64 = 2 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 8] = b"CCWRAPC2";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 const NON_PROMPT_PREFIXES: &[&[u8]] = &[
     b"<local-command-",
@@ -1220,6 +1220,7 @@ fn check_prompt_text_valid(raw_text: &[u8], has_origin_str: bool) -> bool {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct CompactEntry {
+    timestamp_ms: i64,
     session_hash: u128,
     has_session: bool,
     model_idx: u16, // 0 = none, 1 = <synthetic>, >=2 = interned real model
@@ -2439,6 +2440,7 @@ unsafe fn process_streaming_record(
             }
         }
     }
+    compact.timestamp_ms = epoch_ms;
     compact.model_idx = model_idx;
     compact.is_assistant = eff_role == Some(b"assistant");
 
@@ -2630,6 +2632,7 @@ struct ModelUsageSummary {
 
 #[derive(Clone, Default)]
 struct MergedUsageSummary {
+    rates: crate::rates::Usage,
     total_input_tokens: i64,
     total_output_tokens: i64,
     total_cache_creation_tokens: i64,
@@ -2647,7 +2650,8 @@ struct MergedUsageSummary {
     total_web_search_requests: i64,
 }
 
-fn reduce_file_summaries(year: i32, files: &[FileSummary]) -> MergedUsageSummary {
+fn reduce_file_summaries(year: i32, files: &[FileSummary], until: i64) -> MergedUsageSummary {
+    let mut rates = crate::rates::Usage::default();
     let mut interner = ModelInterner::new();
     let mut min_ts_ms: Option<i64> = None;
     let mut session_ids: FxHashSet<u128> = FxHashSet::with_capacity_and_hasher(1024, Default::default());
@@ -2775,6 +2779,7 @@ fn reduce_file_summaries(year: i32, files: &[FileSummary]) -> MergedUsageSummary
 
         let midx = ce.model_idx as usize;
         if midx >= 1 && midx < model_count && !interner.name_at(ce.model_idx).is_empty() {
+            rates.record(ce.timestamp_ms, interner.name_at(ce.model_idx), entry_total.max(0) as u64, until);
             if !model_seen_flag[midx] {
                 model_seen_flag[midx] = true;
                 model_seen_order.push(ce.model_idx);
@@ -2822,6 +2827,7 @@ fn reduce_file_summaries(year: i32, files: &[FileSummary]) -> MergedUsageSummary
     }
 
     MergedUsageSummary {
+        rates,
         total_input_tokens,
         total_output_tokens,
         total_cache_creation_tokens,
@@ -3220,6 +3226,7 @@ fn encode_compact_entry(w: &mut BinWriter, ce: &CompactEntry) {
         w.f64(ce.cost_usd);
     }
     if ce.has_usage {
+        w.i64(ce.timestamp_ms);
         w.i64(ce.input_tokens);
         w.i64(ce.output_tokens);
         w.i64(ce.cache_create_tokens);
@@ -3248,6 +3255,7 @@ fn decode_compact_entry(r: &mut BinReader) -> Option<CompactEntry> {
         ce.cost_usd = r.f64()?;
     }
     if ce.has_usage {
+        ce.timestamp_ms = r.i64()?;
         ce.input_tokens = r.i64()?;
         ce.output_tokens = r.i64()?;
         ce.cache_create_tokens = r.i64()?;
@@ -3357,6 +3365,7 @@ fn decode_file_summary(blob: &[u8]) -> Option<FileSummary> {
 }
 
 fn encode_merged_summary(w: &mut BinWriter, ms: &MergedUsageSummary) {
+    w.str(&serde_json::to_string(&ms.rates).expect("daily token counters"));
     w.i64(ms.total_input_tokens);
     w.i64(ms.total_output_tokens);
     w.i64(ms.total_cache_creation_tokens);
@@ -3398,6 +3407,7 @@ fn encode_merged_summary(w: &mut BinWriter, ms: &MergedUsageSummary) {
 }
 
 fn decode_merged_summary(r: &mut BinReader) -> Option<MergedUsageSummary> {
+    let rates = serde_json::from_str(&r.string()?).ok()?;
     let total_input_tokens = r.i64()?;
     let total_output_tokens = r.i64()?;
     let total_cache_creation_tokens = r.i64()?;
@@ -3436,6 +3446,7 @@ fn decode_merged_summary(r: &mut BinReader) -> Option<MergedUsageSummary> {
     }
 
     Some(MergedUsageSummary {
+        rates,
         total_input_tokens,
         total_output_tokens,
         total_cache_creation_tokens,
@@ -3540,6 +3551,7 @@ fn collect_usage_and_projects(
     roots: &[PathBuf],
     history_path: &Path,
     cache_dir: Option<&Path>,
+    until: i64,
 ) -> (MergedUsageSummary, u64) {
     let mut all_files = Vec::new();
     for root in roots {
@@ -3561,11 +3573,11 @@ fn collect_usage_and_projects(
             },
             || scan_files_parallel(&all_files, year),
         );
-        return (reduce_file_summaries(year, &file_summaries), projects_count);
+        return (reduce_file_summaries(year, &file_summaries, until), projects_count);
     };
 
     let cache_path = cdir.join(format!("cc-v1-{}.bin", year));
-    let roots_fp = roots_fingerprint(roots);
+    let roots_fp = roots_fingerprint(roots) ^ crate::rates::zone_key(year);
 
     if let Ok(mut f) = open_shared_read(&cache_path) {
         let mut prefix = [0u8; 16];
@@ -3637,7 +3649,9 @@ fn collect_usage_and_projects(
                             if parse_ok {
                                 if exact_all_match && hist_matches {
                                     if let Some(merged) = decode_merged_summary(&mut r) {
-                                        return (merged, projects_count);
+                                        if until == i64::MAX || merged.rates.valid_at(until) {
+                                            return (merged, projects_count);
+                                        }
                                     }
                                 }
 
@@ -3702,7 +3716,7 @@ fn collect_usage_and_projects(
 
                                     let resolved: Vec<FileSummary> =
                                         full_summaries.into_iter().map(|o| o.unwrap()).collect();
-                                    let merged = reduce_file_summaries(year, &resolved);
+                                    let merged = reduce_file_summaries(year, &resolved, until);
                                     write_cache_file(
                                         &cache_path,
                                         year,
@@ -3732,7 +3746,7 @@ fn collect_usage_and_projects(
         },
         || scan_files_parallel(&all_files, year),
     );
-    let merged = reduce_file_summaries(year, &file_summaries);
+    let merged = reduce_file_summaries(year, &file_summaries, until);
     write_cache_file(
         &cache_path,
         year,
@@ -3758,6 +3772,36 @@ fn js_math_round_nonneg(x: f64) -> i64 {
     }
 }
 
+pub(crate) fn collect_rates(year: i32, opts: &CollectOptions, now: i64)
+    -> (crate::rates::Usage, std::collections::BTreeSet<i64>)
+{
+    let paths = get_claude_paths(opts);
+    let (usage, _) = collect_usage_and_projects(
+        year, &paths.project_roots, &paths.history_path, opts.effective_cache_dir().as_deref(), now,
+    );
+    // Activity is evidence of a missing day, never a substitute for deduplicated token counts.
+    let calendar = load_stats_cache(&paths.stats_cache_path);
+    let mut hints: std::collections::BTreeSet<i64> = calendar.daily_activity.iter().filter_map(|row| row.date.as_deref())
+        .chain(calendar.daily_model_tokens.iter().filter_map(|row| row.date.as_deref()))
+        .filter_map(parse_date_key)
+        .filter(|&(y, m, d)| y == year && (1..=12).contains(&m) && (1..=31).contains(&d))
+        .map(|(y, m, d)| crate::dates::ymd_to_day_number(y, m, d))
+        .collect();
+    if let Ok(history) = read_shared_to_vec(&paths.history_path) {
+        for line in history.split(|&b| b == b'\n') {
+            let Ok(record) = serde_json::from_slice::<HistoryLine>(line) else { continue };
+            let Some(ts) = record.timestamp.as_ref().and_then(parse_history_timestamp_ms) else {
+                continue;
+            };
+            let (y, m, d) = utc_ms_to_local_ymd(ts);
+            if y == year && ts <= now {
+                hints.insert(crate::dates::ymd_to_day_number(y, m, d));
+            }
+        }
+    }
+    (usage.rates, hints)
+}
+
 pub fn collect_cc_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCardStats, String> {
     let paths = get_claude_paths(opts);
     let cache_dir = opts.effective_cache_dir();
@@ -3767,6 +3811,7 @@ pub fn collect_cc_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCardS
         &paths.project_roots,
         &paths.history_path,
         cache_dir.as_deref(),
+        i64::MAX,
     );
 
     // Only read stats-cache.json when raw logs lack any primary aggregate (saves file I/O + JSON parse on 100% of active years!)
