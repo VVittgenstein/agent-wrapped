@@ -1,6 +1,6 @@
 [package]
 name = "agent-wrapped"
-version = "1.1.2"
+version = "1.2.0-rc.1"
 edition = "2021"
 license = "MIT"
 
@@ -26,6 +26,12 @@ serde_json = "1.0"
 sha2 = "0.10"
 tiny-skia = "0.11"
 ttf-parser = "0.25"
+zstd = "0.13"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -41,7 +47,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
 ] }
-zstd = "0.13"
 
 [profile.release]
 opt-level = 3

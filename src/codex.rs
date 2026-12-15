@@ -1,5 +1,8 @@
+use crate::common::files::{
+    env_path, is_dir, mtime_100ns, open_shared_seq, path_key, read_dir, read_shared_bytes, write_cache,
+};
 use crate::common::{
-    format_number_full, CardKind, CollectOptions, InsightRow, ModelStat, ProviderStat,
+    format_number_full, user_home_dir, CardKind, CollectOptions, InsightRow, ModelStat, ProviderStat,
     UnifiedCardStats,
 };
 use crate::dates::{
@@ -14,12 +17,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::Read;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use zstd::stream::raw::{Decoder as RawZstdDecoder, Operation};
 
 const ZSTD_SUFFIX: &str = ".zst";
@@ -28,9 +30,6 @@ const FORK_PREFIX_MIN_MATCH: usize = 3;
 const LONG_CONTEXT_INPUT_THRESHOLD: u64 = 272_000;
 const MILLION: f64 = 1_000_000.0;
 
-const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
-const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-
 // L2-resident streaming buffers (256 KiB + 128 KiB = 384 KiB < 1 MiB Zen 5 per-core L2)
 const READ_BUF_SIZE: usize = 256 * 1024;
 const ZSTD_OUT_BUF_SIZE: usize = 128 * 1024;
@@ -38,32 +37,23 @@ const PREFIX_CLASSIFY_LEN: usize = 256;
 // 1 worker per physical core avoids SMT L2 window eviction & BMI2 port contention during zstd decode
 const MAX_ZSTD_PHYSICAL_WORKERS: usize = 16;
 
-const CACHE_MAGIC: &[u8; 8] = b"CDXWRAP4";
-// Bump when pricing changes because the annual snapshot includes total_cost.
-const CACHE_VERSION: u32 = 4;
+const CACHE_MAGIC: &[u8; 8] = b"CDXWRAP5";
+// v4 only checked the snapshot year. Also bump when snapshot pricing changes.
+const CACHE_VERSION: u32 = 5;
 const CACHE_FILENAME: &str = "codex-v1.bin";
 
 pub fn resolve_codex_root(opts: &CollectOptions) -> Option<PathBuf> {
     if let Some(ref custom) = opts.custom_root {
         return Some(custom.clone());
     }
-    if let Ok(env_home) = std::env::var("CODEX_HOME") {
-        let trimmed = env_home.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .map(|h| h.join(".codex"))
+    env_path("CODEX_HOME").or_else(|| user_home_dir().map(|h| h.join(".codex")))
 }
 
 pub fn check_codex_data_exists(opts: &CollectOptions) -> bool {
     let Some(root) = resolve_codex_root(opts) else {
         return false;
     };
-    root.join("sessions").is_dir() || root.join("archived_sessions").is_dir()
+    is_dir(&root.join("sessions")) || is_dir(&root.join("archived_sessions"))
 }
 
 #[derive(Debug, Clone)]
@@ -77,8 +67,8 @@ struct DiscoveredFile {
 }
 
 #[inline]
-fn is_rollout_name(name: &str) -> bool {
-    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+fn is_rollout_name(name: &[u8]) -> bool {
+    name.ends_with(b".jsonl") || name.ends_with(b".jsonl.zst")
 }
 
 fn discover_all_rollout_files(codex_root: &Path) -> Vec<DiscoveredFile> {
@@ -88,7 +78,7 @@ fn discover_all_rollout_files(codex_root: &Path) -> Vec<DiscoveredFile> {
     let mut leaf_dirs: Vec<(usize, PathBuf)> = Vec::with_capacity(160);
     let mut seq = 0usize;
 
-    if let Ok(year_entries) = fs::read_dir(&sessions_dir) {
+    if let Ok(year_entries) = read_dir(&sessions_dir) {
         let mut years: Vec<(String, PathBuf)> = year_entries
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
@@ -126,7 +116,7 @@ fn discover_all_rollout_files(codex_root: &Path) -> Vec<DiscoveredFile> {
         }
     }
 
-    if archived_dir.is_dir() {
+    if is_dir(&archived_dir) {
         leaf_dirs.push((seq, archived_dir));
     }
 
@@ -141,28 +131,28 @@ fn discover_all_rollout_files(codex_root: &Path) -> Vec<DiscoveredFile> {
                     continue;
                 }
                 let fname_os = entry.file_name();
-                let fname = fname_os.to_string_lossy();
-                if !is_rollout_name(&fname) {
+                let fname = fname_os.as_encoded_bytes();
+                if !is_rollout_name(fname) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else {
                     continue;
                 };
-                let is_zst = fname.ends_with(ZSTD_SUFFIX);
+                let is_zst = fname.ends_with(ZSTD_SUFFIX.as_bytes());
                 let dedup_key = if is_zst {
-                    fname[..fname.len() - ZSTD_SUFFIX.len()].to_string()
+                    path_key(&Path::new(&fname_os).with_extension("")).into_owned()
                 } else {
-                    fname.into_owned()
+                    path_key(Path::new(&fname_os)).into_owned()
                 };
                 let full_path = entry.path();
-                let path_str = full_path.to_string_lossy().into_owned();
+                let path_str = path_key(&full_path).into_owned();
                 list.push(DiscoveredFile {
                     path: full_path,
                     path_str,
                     dedup_key,
                     is_zst,
-                    size: meta.file_size(),
-                    mtime_100ns: meta.last_write_time(),
+                    size: meta.len(),
+                    mtime_100ns: mtime_100ns(&meta),
                 });
             }
         }
@@ -1305,6 +1295,7 @@ impl WorkerReusableScratch {
                 let mut in_pos = 0usize;
                 let mut eof = false;
                 let mut may_have_buffered_output = false;
+                let mut frame_complete = false;
 
                 loop {
                     if in_pos == in_valid && !eof {
@@ -1317,6 +1308,7 @@ impl WorkerReusableScratch {
                             Ok(n) => {
                                 in_valid = n;
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(_) => return None,
                         }
                     }
@@ -1333,6 +1325,7 @@ impl WorkerReusableScratch {
                         Err(_) => return None,
                     };
                     in_pos += status.bytes_read;
+                    frame_complete = status.remaining == 0;
                     if status.bytes_written > 0 {
                         self.scanner
                             .feed_chunk(&self.out_buf[..status.bytes_written], &mut parser);
@@ -1340,18 +1333,29 @@ impl WorkerReusableScratch {
                     may_have_buffered_output =
                         status.remaining > 0 && status.bytes_written == self.out_buf.len();
                     if status.bytes_read == 0 && status.bytes_written == 0 {
-                        break;
+                        return None;
                     }
+                }
+                if !frame_complete {
+                    return None;
                 }
             }
             self.scanner.finish(&mut parser);
         } else {
+            let mut bytes_read = 0u64;
             loop {
                 match file.read(&mut self.in_buf) {
                     Ok(0) => break,
-                    Ok(n) => self.scanner.feed_chunk(&self.in_buf[..n], &mut parser),
+                    Ok(n) => {
+                        bytes_read += n as u64;
+                        self.scanner.feed_chunk(&self.in_buf[..n], &mut parser);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return None,
                 }
+            }
+            if bytes_read < actual_size {
+                return None;
             }
             self.scanner.finish(&mut parser);
         }
@@ -1380,7 +1384,13 @@ impl WorkerReusableScratch {
         let reader = std::thread::spawn(move || {
             while let Ok(mut buf) = ret_rx.recv() {
                 buf.resize(CHUNK, 0);
-                match file.read(&mut buf) {
+                let result = loop {
+                    match file.read(&mut buf) {
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        other => break other,
+                    }
+                };
+                match result {
                     Ok(0) => break,
                     Ok(n) => {
                         buf.truncate(n);
@@ -1397,6 +1407,7 @@ impl WorkerReusableScratch {
         });
 
         let mut ok = true;
+        let mut frame_complete = false;
         let mut may_have_buffered_output = false;
         while let Ok(res) = rx.recv() {
             let Ok(in_chunk) = res else {
@@ -1416,6 +1427,7 @@ impl WorkerReusableScratch {
                     }
                 };
                 in_pos += status.bytes_read;
+                frame_complete = status.remaining == 0;
                 if status.bytes_written > 0 {
                     self.scanner
                         .feed_chunk(&self.out_buf[..status.bytes_written], parser);
@@ -1423,6 +1435,7 @@ impl WorkerReusableScratch {
                 may_have_buffered_output =
                     status.remaining > 0 && status.bytes_written == self.out_buf.len();
                 if status.bytes_read == 0 && status.bytes_written == 0 {
+                    ok = false;
                     break;
                 }
             }
@@ -1440,6 +1453,7 @@ impl WorkerReusableScratch {
                         break;
                     }
                 };
+                frame_complete = status.remaining == 0;
                 if status.bytes_written > 0 {
                     self.scanner
                         .feed_chunk(&self.out_buf[..status.bytes_written], parser);
@@ -1451,39 +1465,34 @@ impl WorkerReusableScratch {
                 }
             }
         }
-        let _ = reader.join();
-        ok
+        // A failed decoder must also release a producer waiting for its next buffer.
+        drop(ret_tx);
+        drop(rx);
+        reader.join().is_ok() && ok && frame_complete
     }
-}
-
-fn open_shared_seq(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-        .open(path)
 }
 
 fn open_with_sibling_fallback(item: &DiscoveredFile) -> Option<(File, bool, u64, u64)> {
     match open_shared_seq(&item.path) {
         Ok(f) => {
             if let Ok(m) = f.metadata() {
-                Some((f, item.is_zst, m.file_size(), m.last_write_time()))
+                Some((f, item.is_zst, m.len(), mtime_100ns(&m)))
             } else {
                 Some((f, item.is_zst, item.size, item.mtime_100ns))
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let sibling_str = if item.is_zst {
-                item.path_str[..item.path_str.len() - ZSTD_SUFFIX.len()].to_string()
+            let sibling_path = if item.is_zst {
+                item.path.with_extension("")
             } else {
-                format!("{}{}", item.path_str, ZSTD_SUFFIX)
+                let mut path = item.path.clone();
+                path.as_mut_os_string().push(ZSTD_SUFFIX);
+                path
             };
-            let sibling_path = PathBuf::from(&sibling_str);
             let f = open_shared_seq(&sibling_path).ok()?;
             let (sz, mt) = f
                 .metadata()
-                .map(|m| (m.file_size(), m.last_write_time()))
+                .map(|m| (m.len(), mtime_100ns(&m)))
                 .unwrap_or((0, 0));
             Some((f, !item.is_zst, sz, mt))
         }
@@ -1514,20 +1523,9 @@ struct SessionView<'a> {
 
 /// Fast zero-allocation cache reader when `discovered` matches the exact cached file sequence `(path, size, mtime_100ns)`.
 fn try_borrow_exact_cache<'a>(
-    cache_bytes: &'a [u8],
+    mut r: BinReader<'a>,
     discovered: &[DiscoveredFile],
-) -> Option<(Vec<SessionView<'a>>, usize)> {
-    let mut r = BinReader {
-        buf: cache_bytes,
-        pos: 0,
-    };
-    if r.read_exact(8)? != CACHE_MAGIC {
-        return None;
-    }
-    if r.read_u32()? != CACHE_VERSION {
-        return None;
-    }
-    let _snap_offset = r.read_u64()?;
+) -> Option<Vec<SessionView<'a>>> {
     let model_count = r.read_u32()? as usize;
     let mut models: Vec<&'a str> = Vec::with_capacity(model_count.min(4096));
     for _ in 0..model_count {
@@ -1601,15 +1599,14 @@ fn try_borrow_exact_cache<'a>(
             events,
         });
     }
-    Some((views, r.pos))
+    Some(views)
 }
 
 #[derive(Serialize, Deserialize)]
 struct CachedYearSnapshot {
     #[serde(default)]
     rates: Option<crate::rates::Usage>,
-    #[serde(default)]
-    zone_key: u128,
+    zone_keys: BTreeMap<i32, u128>,
     year: i32,
     tz_probe: (i32, u32, u32, i32, u32, u32),
     earliest_session_date_ms: Option<i64>,
@@ -1625,28 +1622,60 @@ fn current_tz_probe(year: i32) -> (i32, u32, u32, i32, u32, u32) {
     (y1, m1, d1, y2, m2, d2)
 }
 
-/// Verifies every single discovered file's `(path, size, mtime_100ns)` without allocating per-event Vecs,
-/// then reconstructs `UnifiedCardStats` with live `history.jsonl` and live `now_ms` streaks/daysAgo.
+// The local offset table in dates.rs also uses one time zone per process.
+fn annual_zone_key(year: i32) -> u128 {
+    static KEYS: LazyLock<Mutex<FxHashMap<i32, u128>>> = LazyLock::new(Mutex::default);
+    *KEYS
+        .lock()
+        .unwrap()
+        .entry(year)
+        .or_insert_with(|| crate::rates::zone_key(year))
+}
+
+// Offset-free timestamps in file summaries may belong to other years.
+// Validate their interpretation before any snapshot or record reuse.
+fn read_zoned_cache(cache_bytes: &[u8]) -> Option<(BinReader<'_>, CachedYearSnapshot)> {
+    let mut r = BinReader {
+        buf: cache_bytes,
+        pos: 0,
+    };
+    if r.read_exact(8)? != CACHE_MAGIC || r.read_u32()? != CACHE_VERSION {
+        return None;
+    }
+    let snap_offset = usize::try_from(r.read_u64()?).ok()?;
+    let records = cache_bytes.get(r.pos..snap_offset)?;
+    r.pos = snap_offset;
+    let snap: CachedYearSnapshot = serde_json::from_str(r.read_str()?).ok()?;
+    if !(0..=9999).contains(&snap.year)
+        || snap.tz_probe != current_tz_probe(snap.year)
+        || !snap.zone_keys.contains_key(&snap.year)
+        || snap.zone_keys.iter().any(|(&year, &key)| {
+            !(0..=9999).contains(&year) || key != annual_zone_key(year)
+        })
+    {
+        return None;
+    }
+    Some((
+        BinReader {
+            buf: records,
+            pos: 0,
+        },
+        snap,
+    ))
+}
+
+/// Verify every file's `(path, size, mtime_100ns)` without allocating per-event Vecs,
+/// then refresh dynamic fields from `history.jsonl` and `now_ms`.
 fn try_fast_verified_snapshot(
-    cache_bytes: &[u8],
+    mut r: BinReader<'_>,
+    snap: CachedYearSnapshot,
     discovered: &[DiscoveredFile],
     year: i32,
     now_ms: i64,
     codex_root: &Path,
     rates: Option<&mut crate::rates::Usage>,
 ) -> Option<UnifiedCardStats> {
-    let mut r = BinReader {
-        buf: cache_bytes,
-        pos: 0,
-    };
-    if r.read_exact(8)? != CACHE_MAGIC {
-        return None;
-    }
-    if r.read_u32()? != CACHE_VERSION {
-        return None;
-    }
-    let snap_offset = r.read_u64()? as usize;
-    if snap_offset == 0 || snap_offset >= cache_bytes.len() {
+    if snap.year != year {
         return None;
     }
     let model_count = r.read_u32()? as usize;
@@ -1658,22 +1687,11 @@ fn try_fast_verified_snapshot(
         return None;
     }
 
-    // Read snapshot header first to check year & timezone before walking all file bodies
-    let mut sr = BinReader {
-        buf: cache_bytes,
-        pos: snap_offset,
-    };
-    let snap_json = sr.read_str()?;
-    let snap: CachedYearSnapshot = serde_json::from_str(snap_json).ok()?;
-    if snap.year != year || snap.tz_probe != current_tz_probe(year) {
-        return None;
-    }
-
     // Verify `(path, size, mtime_100ns)` of every single file using O(1) per-file `record_skip_len`!
     for item in discovered {
         let rec_body_len = r.read_u32()? as usize;
         let rec_end = r.pos.checked_add(rec_body_len)?;
-        if rec_end > snap_offset {
+        if rec_end > r.buf.len() {
             return None;
         }
         let path_str = r.read_str()?;
@@ -1685,10 +1703,9 @@ fn try_fast_verified_snapshot(
         r.pos = rec_end;
     }
 
-    // All 2,063+ files verified identical in ~0.1 ms! Recompute dynamic fields (`history.jsonl` + `now_ms`).
     if let Some(output) = rates {
         let daily = snap.rates?;
-        if !daily.valid_at(now_ms) || snap.zone_key != crate::rates::zone_key(year) {
+        if !daily.valid_at(now_ms) {
             return None;
         }
         *output = daily;
@@ -1725,24 +1742,8 @@ fn try_fast_verified_snapshot(
     Some(stats)
 }
 
-fn load_binary_cache_map(cache_bytes: &[u8]) -> FxHashMap<String, FileRolloutSummary> {
+fn load_binary_cache_map(mut r: BinReader<'_>) -> FxHashMap<String, FileRolloutSummary> {
     let mut map = FxHashMap::default();
-    let mut r = BinReader {
-        buf: cache_bytes,
-        pos: 0,
-    };
-    let Some(magic) = r.read_exact(8) else {
-        return map;
-    };
-    if magic != CACHE_MAGIC {
-        return map;
-    }
-    if r.read_u32() != Some(CACHE_VERSION) {
-        return map;
-    }
-    let Some(_snap_offset) = r.read_u64() else {
-        return map;
-    };
     let Some(model_count) = r.read_u32() else {
         return map;
     };
@@ -1900,11 +1901,8 @@ fn load_binary_cache_map(cache_bytes: &[u8]) -> FxHashMap<String, FileRolloutSum
 fn save_binary_cache(
     cache_dir: &Path,
     summaries: &[FileRolloutSummary],
-    snap: &CachedYearSnapshot,
+    snap: &mut CachedYearSnapshot,
 ) {
-    if fs::create_dir_all(cache_dir).is_err() {
-        return;
-    }
     let mut model_map: FxHashMap<&str, u16> = FxHashMap::default();
     let mut models: Vec<&str> = Vec::new();
     for s in summaries {
@@ -1928,6 +1926,29 @@ fn save_binary_cache(
     }
     out.extend_from_slice(&(summaries.len() as u32).to_le_bytes());
 
+    let mut last_day = i64::MIN;
+    let mut write_timestamp = |out: &mut Vec<u8>, ms: i64| {
+        out.extend_from_slice(&ms.to_le_bytes());
+        let day = ms.div_euclid(86_400_000);
+        if day == last_day {
+            return;
+        }
+        last_day = day;
+        let (year, month, date) = crate::dates::day_number_to_ymd(day);
+        let mut include = |y| {
+            if (0..=9999).contains(&y) {
+                snap.zone_keys.entry(y).or_insert_with(|| annual_zone_key(y));
+            }
+        };
+        include(year);
+        // UTC and wall time can straddle New Year. Local parsing also probes the prior day.
+        match (month, date) {
+            (1, 1..=2) => include(year - 1),
+            (12, 30..=31) => include(year + 1),
+            _ => {}
+        }
+    };
+
     for s in summaries {
         let len_pos = out.len();
         out.extend_from_slice(&0u32.to_le_bytes()); // placeholder for rec_body_len
@@ -1941,14 +1962,14 @@ fn save_binary_cache(
         write_bin_opt_str(&mut out, s.forked_from_id.as_deref());
         if let Some(sd) = s.session_date_ms {
             out.push(1);
-            out.extend_from_slice(&sd.to_le_bytes());
+            write_timestamp(&mut out, sd);
         } else {
             out.push(0);
         }
 
         out.extend_from_slice(&(s.user_messages.len() as u32).to_le_bytes());
         for m in &s.user_messages {
-            out.extend_from_slice(&m.ts_ms.to_le_bytes());
+            write_timestamp(&mut out, m.ts_ms);
             match m.id.as_deref() {
                 Some(id_s) if id_s == m.signature => {
                     out.push(1);
@@ -1968,7 +1989,7 @@ fn save_binary_cache(
 
         out.extend_from_slice(&(s.events.len() as u32).to_le_bytes());
         for ev in &s.events {
-            out.extend_from_slice(&ev.ts_ms.to_le_bytes());
+            write_timestamp(&mut out, ev.ts_ms);
             let m_name = s.local_models[ev.local_model_idx as usize].as_str();
             let g_idx = model_map[m_name];
             out.extend_from_slice(&g_idx.to_le_bytes());
@@ -1991,11 +2012,7 @@ fn save_binary_cache(
         write_bin_str(&mut out, &snap_json);
     }
 
-    let final_path = cache_dir.join(CACHE_FILENAME);
-    let tmp_path = cache_dir.join(format!("{}.tmp.{}", CACHE_FILENAME, std::process::id()));
-    if fs::write(&tmp_path, &out).is_ok() {
-        let _ = fs::rename(&tmp_path, &final_path);
-    }
+    let _ = write_cache(&cache_dir.join(CACHE_FILENAME), |f| f.write_all(&out));
 }
 
 #[inline]
@@ -2025,6 +2042,7 @@ fn write_var_u64(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+#[derive(Clone, Copy)]
 struct BinReader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -3063,38 +3081,56 @@ pub fn collect_codex_stats(year: i32, opts: &CollectOptions) -> Result<UnifiedCa
     collect_with_rates(year, opts, None)
 }
 
-pub(crate) fn collect_with_rates(year: i32, opts: &CollectOptions, mut output: Option<&mut crate::rates::Usage>) -> Result<UnifiedCardStats, String> {
-    let codex_root = resolve_codex_root(opts)
+pub(crate) fn collect_with_rates(
+    year: i32,
+    opts: &CollectOptions,
+    mut output: Option<&mut crate::rates::Usage>,
+) -> Result<UnifiedCardStats, String> {
+    let mut codex_root = resolve_codex_root(opts)
         .ok_or_else(|| "Unable to resolve Codex home directory".to_string())?;
     let now_ms = opts.effective_now_ms();
+    let mut cache_dir = opts.effective_cache_dir();
 
+    // Resolve once so every DirEntry path is scoped to the caller's working directory.
+    if codex_root.is_relative() {
+        match std::path::absolute(&codex_root) {
+            Ok(root) => codex_root = root,
+            Err(_) => cache_dir = None,
+        }
+    }
     let discovered = discover_all_rollout_files(&codex_root);
-    let cache_dir = opts.effective_cache_dir();
 
     let raw_cache_bytes = cache_dir
         .as_ref()
-        .and_then(|dir| fs::read(dir.join(CACHE_FILENAME)).ok());
+        .and_then(|dir| read_shared_bytes(&dir.join(CACHE_FILENAME)).ok());
 
-    // 1. O(N) stat-verified snapshot fast path (~3-5 ms for 2,063 files, 0 event deserialization)
-    if let Some(ref bytes) = raw_cache_bytes {
-        if let Some(fast_stats) =
-            try_fast_verified_snapshot(bytes, &discovered, year, now_ms, &codex_root, output.as_deref_mut())
-        {
+    let cache = raw_cache_bytes.as_deref().and_then(read_zoned_cache);
+    let mut cached_map = if let Some((records, snap)) = cache {
+        // Stat-verified snapshot fast path with no event deserialization.
+        if let Some(fast_stats) = try_fast_verified_snapshot(
+            records,
+            snap,
+            &discovered,
+            year,
+            now_ms,
+            &codex_root,
+            output.as_deref_mut(),
+        ) {
             return Ok(fast_stats);
         }
-        // 2. Same files on disk, different requested `--year` (e.g. `--year 2025`): zero-copy borrowed Pass 2
-        if let Some((borrowed_views, _)) = try_borrow_exact_cache(bytes, &discovered) {
+        // Same files on disk, different requested year or rates window.
+        if let Some(borrowed_views) = try_borrow_exact_cache(records, &discovered) {
             let mut rates = crate::rates::Usage::default();
-            let (stats, _) = compute_stats_from_views(year, now_ms, &codex_root, borrowed_views, &mut rates);
-            if let Some(out) = output { *out = rates; }
+            let (stats, _) =
+                compute_stats_from_views(year, now_ms, &codex_root, borrowed_views, &mut rates);
+            if let Some(out) = output {
+                *out = rates;
+            }
             return Ok(stats);
         }
-    }
-
-    // Partial cache hit or pure cold scan
-    let mut cached_map = match raw_cache_bytes {
-        Some(ref bytes) => load_binary_cache_map(bytes),
-        None => FxHashMap::default(),
+        load_binary_cache_map(records)
+    } else {
+        FxHashMap::default()
     };
 
     let mut summaries: Vec<Option<FileRolloutSummary>> = vec![None; discovered.len()];
@@ -3205,15 +3241,15 @@ pub(crate) fn collect_with_rates(year: i32, opts: &CollectOptions, mut output: O
 
     if let Some(ref dir) = cache_dir {
         if cache_dirty {
-            let snap = CachedYearSnapshot {
+            let mut snap = CachedYearSnapshot {
                 rates: Some(rates),
-                zone_key: crate::rates::zone_key(year),
+                zone_keys: BTreeMap::from([(year, annual_zone_key(year))]),
                 year,
                 tz_probe: current_tz_probe(year),
                 earliest_session_date_ms,
                 base_stats: stats.clone(),
             };
-            save_binary_cache(dir, &final_summaries, &snap);
+            save_binary_cache(dir, &final_summaries, &mut snap);
         }
     }
 
@@ -3247,6 +3283,160 @@ mod tests {
             "payload": payload,
         })
         .to_string()
+    }
+
+    fn write_token_rollout(root: &Path, ts: &str, tokens: u64) {
+        let archive = root.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let line = jsonl_line(
+            ts,
+            "event_msg",
+            serde_json::json!({
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": tokens, "total_tokens": tokens}}
+            }),
+        );
+        let mut file = File::create(archive.join("same.jsonl")).unwrap();
+        writeln!(file, "{line}").unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+    }
+
+    #[test]
+    fn cache_tracks_relative_roots_and_time_zones() {
+        // Isolate both the working directory and libc's time zone from concurrent tests.
+        const EXPECTED: &str = "AGENT_WRAPPED_TEST_CODEX_TOKENS";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let year = std::env::var("AGENT_WRAPPED_TEST_CODEX_YEAR")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut opts = CollectOptions {
+                custom_root: Some("home".into()),
+                cache_dir: Some("../cache".into()),
+                no_cache: false,
+                reference_now_ms: Some(1_790_251_200_000),
+            };
+            let cached = collect_codex_stats(year, &opts).unwrap();
+            opts.no_cache = true;
+            let fresh = collect_codex_stats(year, &opts).unwrap();
+            assert_eq!(fresh.total_tokens, expected.parse::<u64>().unwrap());
+            assert_eq!(cached, fresh);
+
+            let root = std::path::absolute("home").unwrap();
+            let files = discover_all_rollout_files(&root);
+            let bytes = fs::read(Path::new("../cache").join(CACHE_FILENAME)).unwrap();
+            let (records, snap) = read_zoned_cache(&bytes).unwrap();
+            let warm = try_fast_verified_snapshot(
+                records, snap, &files, year, opts.effective_now_ms(), &root, None,
+            );
+            assert_eq!(warm.unwrap(), fresh);
+            return;
+        }
+
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let run = |dir: &str, zone: &str, year: i32, tokens: u64| {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "codex::tests::cache_tracks_relative_roots_and_time_zones",
+                ])
+                .current_dir(temp.path().join(dir))
+                .env(EXPECTED, tokens.to_string())
+                .env("AGENT_WRAPPED_TEST_CODEX_YEAR", year.to_string())
+                .env("TZ", zone)
+                .status()
+                .unwrap();
+            assert!(status.success(), "dir={dir}, TZ={zone}");
+            assert!(temp.path().join("cache").join(CACHE_FILENAME).is_file());
+        };
+        // New York and Los Angeles agree on both date probes but not the year of this event.
+        let ts = if cfg!(unix) {
+            "2026-01-01T06:30:00Z"
+        } else {
+            "2026-06-01T12:00:00Z"
+        };
+        for (dir, tokens) in [("first", 100), ("second", 900)] {
+            write_token_rollout(&temp.path().join(dir).join("home"), ts, tokens);
+            run(dir, "America/New_York", 2026, tokens);
+        }
+        #[cfg(unix)]
+        {
+            run("second", "America/Los_Angeles", 2026, 0);
+            // The 2026 offsets match, but Amman was one hour behind Riyadh in January 2021.
+            let root = temp.path().join("older/home");
+            write_token_rollout(&root, "2021-01-01T00:30:00", 100);
+            run("older", "Asia/Riyadh", 2026, 0);
+            run("older", "Asia/Amman", 2021, 100);
+        }
+    }
+
+    #[test]
+    fn cache_rejects_another_years_stale_local_timestamps() {
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        let opts = CollectOptions {
+            custom_root: Some(root.to_owned()),
+            cache_dir: Some(cache.clone()),
+            no_cache: false,
+            reference_now_ms: Some(1_790_251_200_000),
+        };
+        write_token_rollout(root, "2021-01-01T00:30:00", 100);
+        assert_eq!(collect_codex_stats(2026, &opts).unwrap().total_tokens, 0);
+        let bytes = fs::read(cache.join(CACHE_FILENAME)).unwrap();
+        let (records, mut snap) = read_zoned_cache(&bytes).unwrap();
+        let mut summary = load_binary_cache_map(records).into_values().next().unwrap();
+        assert_eq!(snap.zone_keys[&2026], annual_zone_key(2026));
+        assert!(snap.zone_keys.contains_key(&2020));
+        *snap.zone_keys.get_mut(&2021).unwrap() ^= 1;
+        summary.events[0].ts_ms -= 3_600_000;
+        let full = collect_codex_stats(2021, &CollectOptions { no_cache: true, ..opts.clone() })
+            .unwrap();
+        assert_eq!(full.total_tokens, 100);
+        let mut totals = Vec::new();
+        for partial in [false, true] {
+            save_binary_cache(&cache, std::slice::from_ref(&summary), &mut snap);
+            if partial {
+                fs::write(root.join("archived_sessions/extra.jsonl"), b"{}\n").unwrap();
+            }
+            totals.push(collect_codex_stats(2021, &opts).unwrap().total_tokens);
+        }
+        assert_eq!(totals, [full.total_tokens; 2]);
+    }
+
+    #[test]
+    fn cache_rejects_stale_zone_with_matching_date_probes() {
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let root = temp.path();
+        let cache = root.join("cache");
+        let opts = CollectOptions {
+            custom_root: Some(root.to_owned()),
+            cache_dir: Some(cache.clone()),
+            no_cache: false,
+            reference_now_ms: Some(1_790_251_200_000),
+        };
+        write_token_rollout(root, "2026-01-01T00:30:00", 100);
+        let fresh = collect_codex_stats(2026, &opts).unwrap();
+        assert_eq!(fresh.total_tokens, 100);
+        let bytes = fs::read(cache.join(CACHE_FILENAME)).unwrap();
+        let (records, mut snap) = read_zoned_cache(&bytes).unwrap();
+        let mut summary = load_binary_cache_map(records).into_values().next().unwrap();
+        // An offset-free timestamp parsed in a different zone can fall in the previous year.
+        summary.events[0].ts_ms = parse_js_date_ms("2025-12-31T21:30:00").unwrap();
+        *snap.zone_keys.get_mut(&2026).unwrap() ^= 1;
+        snap.base_stats.total_tokens = 0;
+        let mut seed = || save_binary_cache(&cache, std::slice::from_ref(&summary), &mut snap);
+        seed();
+        assert!(read_zoned_cache(&fs::read(cache.join(CACHE_FILENAME)).unwrap()).is_none());
+        assert_eq!(collect_codex_stats(2026, &opts).unwrap(), fresh);
+        seed();
+        let mut rates = crate::rates::Usage::default();
+        let stats = collect_with_rates(2026, &opts, Some(&mut rates)).unwrap();
+        assert_eq!(stats, fresh);
+        seed();
+        fs::write(root.join("archived_sessions/extra.jsonl"), b"{}\n").unwrap();
+        assert_eq!(collect_codex_stats(2026, &opts).unwrap().total_tokens, 100);
     }
 
     #[test]
@@ -3428,6 +3618,46 @@ mod tests {
             get_model_pricing("openai/gpt-6.3-astra-2026-12-10", true),
             Some(PricingTier { input: 16.0, cached: 0.8, output: 60.0 })
         );
+    }
+
+    #[test]
+    fn truncated_zstd_requires_a_complete_frame_before_caching() {
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let archive = temp.path().join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let path = archive.join("data.jsonl.zst");
+        let encoded = zstd::stream::encode_all(b"{}\n".as_slice(), 1).unwrap();
+        let mut worker = WorkerReusableScratch::new().unwrap();
+        fs::write(&path, &encoded[..encoded.len() - 1]).unwrap();
+        let item = discover_all_rollout_files(temp.path()).pop().unwrap();
+        assert!(worker.parse_rollout(&item).is_none());
+        fs::write(&path, &encoded).unwrap();
+        assert!(worker.parse_rollout(&item).is_some());
+    }
+
+    #[test]
+    fn sibling_rotation_and_symlink_filtering() {
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let archive = temp.path().join("archived_sessions");
+        fs::create_dir(&archive).unwrap();
+        let plain = archive.join("plain.jsonl");
+        let compressed = archive.join("plain.jsonl.zst");
+        fs::write(&plain, b"{}\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&plain, archive.join("link.jsonl")).unwrap();
+            symlink(&archive, temp.path().join("sessions")).unwrap();
+        }
+        let files = discover_all_rollout_files(temp.path());
+        assert_eq!(files.len(), 1);
+        fs::rename(&plain, &compressed).unwrap();
+        let (_, zst, size, _) = open_with_sibling_fallback(&files[0]).unwrap();
+        assert!(zst);
+        assert_eq!(size, 3);
+        let files = discover_all_rollout_files(temp.path());
+        fs::rename(&compressed, &plain).unwrap();
+        assert!(!open_with_sibling_fallback(&files[0]).unwrap().1);
     }
 
     #[test]

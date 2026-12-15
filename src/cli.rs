@@ -1,18 +1,26 @@
 use crate::antigravity::{check_antigravity_data_exists, collect_antigravity_stats};
 use crate::cc::{check_cc_data_exists, collect_cc_stats};
+#[cfg(windows)]
 use crate::clipboard_win::{
     copy_png_and_rgba_to_clipboard, is_clipboard_history_enabled, push_rendered_cards_in_process,
     run_internal_clipboard_pusher_from_stdin, spawn_background_clipboard_pusher,
 };
 use crate::codex::{check_codex_data_exists, collect_codex_stats};
+#[cfg(windows)]
+use crate::common::user_home_dir;
 use crate::common::{
     format_cost_full, format_number_compact, CardKind, CollectOptions, UnifiedCardStats,
 };
-use crate::dates::{build_weekday_activity, format_date_long, utc_ms_to_local_ymd};
+use crate::dates::{
+    build_weekday_activity, format_date_long, format_local_stamp_now, utc_ms_to_local_ymd,
+};
 use crate::render::{render_card, RenderedCard};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+#[cfg(windows)]
+use std::io::IsTerminal;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -21,116 +29,109 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliDispatch {
+    #[cfg(windows)]
     InternalClipboardPush,
     All(Vec<String>),
     Single(CardKind, Vec<String>),
 }
 
 /// Classifies raw process arguments (`raw_args[0]` = `argv[0]`, `raw_args[1..]` = CLI args):
-/// 1) `--internal-clipboard-push` -> internal background `Win+V` pusher
+/// 1) Windows only: `--internal-clipboard-push` -> internal background `Win+V` pusher
 /// 2) Explicit subcommand (`cc`|`claude`, `codex`, `antigravity`|`agy`, `all`)
 /// 3) `argv[0]` stem fallback (`cc-wrapped*`, `codex-wrapped*`, `antigravity-wrapped*`, else `all`)
 pub fn classify_cli_args(raw_args: &[String]) -> CliDispatch {
+    #[cfg(windows)]
     if raw_args.get(1).map(String::as_str) == Some("--internal-clipboard-push") {
         return CliDispatch::InternalClipboardPush;
     }
 
-    if let Some(sub) = raw_args.get(1).map(String::as_str) {
-        let tail = if raw_args.len() > 2 {
-            raw_args[2..].to_vec()
-        } else {
-            Vec::new()
-        };
-        match sub {
-            "cc" | "claude" => return CliDispatch::Single(CardKind::Cc, tail),
-            "codex" => return CliDispatch::Single(CardKind::Codex, tail),
-            "antigravity" | "agy" => return CliDispatch::Single(CardKind::Antigravity, tail),
-            "all" => return CliDispatch::All(tail),
+    match split_cli_args(raw_args) {
+        (Some(kind), args) => CliDispatch::Single(kind, args.to_vec()),
+        (None, args) => CliDispatch::All(args.to_vec()),
+    }
+}
+
+fn split_cli_args<T: AsRef<OsStr>>(raw_args: &[T]) -> (Option<CardKind>, &[T]) {
+    let rest = raw_args.get(1..).unwrap_or_default();
+    if let Some((sub, tail)) = rest.split_first() {
+        match sub.as_ref().to_str() {
+            Some("cc" | "claude") => return (Some(CardKind::Cc), tail),
+            Some("codex") => return (Some(CardKind::Codex), tail),
+            Some("antigravity" | "agy") => return (Some(CardKind::Antigravity), tail),
+            Some("all") => return (None, tail),
             _ => {}
         }
     }
 
-    let rest = if raw_args.len() > 1 {
-        raw_args[1..].to_vec()
-    } else {
-        Vec::new()
-    };
     let stem = raw_args
         .first()
-        .and_then(|a0| Path::new(a0).file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
+        .and_then(|a0| Path::new(a0.as_ref()).file_stem())
+        .unwrap_or_default()
         .to_ascii_lowercase();
-
-    if stem.starts_with("cc-wrapped") {
-        CliDispatch::Single(CardKind::Cc, rest)
-    } else if stem.starts_with("codex-wrapped") {
-        CliDispatch::Single(CardKind::Codex, rest)
-    } else if stem.starts_with("antigravity-wrapped") {
-        CliDispatch::Single(CardKind::Antigravity, rest)
+    let stem = stem.as_encoded_bytes();
+    let kind = if stem.starts_with(b"cc-wrapped") {
+        Some(CardKind::Cc)
+    } else if stem.starts_with(b"codex-wrapped") {
+        Some(CardKind::Codex)
+    } else if stem.starts_with(b"antigravity-wrapped") {
+        Some(CardKind::Antigravity)
     } else {
-        CliDispatch::All(rest)
-    }
+        None
+    };
+    (kind, rest)
 }
 
 pub fn run_from_env() -> ExitCode {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-clipboard-push"))
-    {
+    let raw_args: Vec<_> = std::env::args_os().collect();
+    #[cfg(windows)]
+    if raw_args.get(1).is_some_and(|arg| arg == "--internal-clipboard-push") {
         return run_internal_clipboard_pusher_from_stdin();
     }
-    let raw_args: Vec<String> = std::env::args().collect();
-    match classify_cli_args(&raw_args) {
-        CliDispatch::InternalClipboardPush => run_internal_clipboard_pusher_from_stdin(),
-        CliDispatch::All(args) => {
-            let env = AllRunEnv::from_process();
-            let mut out = io::stdout();
-            let mut err = io::stderr();
-            run_all_parallel_with_env(&args, &env, &mut out, &mut err)
-        }
-        CliDispatch::Single(kind, args) => {
-            let opts = CollectOptions::default();
-            let exe_path = std::env::current_exe().ok();
-            let mut out = io::stdout();
-            let mut err = io::stderr();
-            run_single_tool_with_env(
-                kind,
-                &args,
-                &opts,
-                exe_path.as_deref(),
-                true,
-                &mut out,
-                &mut err,
-            )
-        }
-    }
+    let (kind, args) = split_cli_args(&raw_args);
+    run_cli(kind, args)
 }
 
 pub fn run_single_tool_cli(kind: CardKind) -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let opts = CollectOptions::default();
-    let exe_path = std::env::current_exe().ok();
-    let mut out = io::stdout();
-    let mut err = io::stderr();
-    run_single_tool_with_env(
-        kind,
-        &args,
-        &opts,
-        exe_path.as_deref(),
-        true,
-        &mut out,
-        &mut err,
-    )
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    run_cli(Some(kind), &args)
 }
 
 pub fn run_all_parallel_cli() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let env = AllRunEnv::from_process();
-    let mut out = io::stdout();
-    let mut err = io::stderr();
-    run_all_parallel_with_env(&args, &env, &mut out, &mut err)
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    run_cli(None, &args)
 }
 
-fn parse_year_value(raw: &str) -> Result<i32, String> {
+fn run_cli(kind: Option<CardKind>, args: &[OsString]) -> ExitCode {
+    let env = RunEnv::from_process();
+    let mut out = io::stdout();
+    let mut err = io::stderr();
+    match kind {
+        Some(kind) => run_single_tool_with_env(kind, args, &env, &mut out, &mut err),
+        None => run_all_parallel_with_env(args, &env, &mut out, &mut err),
+    }
+}
+
+// Strip only the ASCII option prefix. A Unix path can contain arbitrary non-NUL bytes.
+fn inline_path<'a>(arg: &'a OsStr, prefix: &str) -> Option<&'a OsStr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes()
+            .strip_prefix(prefix.as_bytes())
+            .map(OsStr::from_bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str()?.strip_prefix(prefix).map(OsStr::new)
+    }
+}
+
+fn nonblank_path(path: &OsStr) -> bool {
+    !path.to_str().is_some_and(|s| s.trim().is_empty())
+}
+
+fn parse_year_value(raw: impl AsRef<OsStr>) -> Result<i32, String> {
+    let raw = raw.as_ref().to_str().ok_or("Invalid year: expected UTF-8")?;
     match raw.parse::<i32>() {
         Ok(y) if y >= 2020 => Ok(y),
         _ => Err(format!("Invalid year: {} (must be >= 2020)", raw)),
@@ -144,11 +145,11 @@ fn path_has_node_modules(path: &Path) -> bool {
     })
 }
 
-/// Resolves output root directory for `all` mode according to the 3-tier priority contract:
+/// Resolves the output root for `all` and default single-client PNGs on Unix:
 /// 1) Explicit CLI `--out-dir` / `-o` / `-OutRoot` or `WRAPPED_OUT_DIR`
-/// 2) Local `tools\wrapped\bin\wrapped-run.exe` layout (`<exe_dir>` has no `node_modules` AND `<exe_dir>/../Wrapped.bat` exists) -> `<exe_dir>/../output`
+/// 2) Windows only: local `Wrapped.bat` layout outside `node_modules` -> `<exe_dir>/../output`
 /// 3) `<cwd>/wrapped-output`
-fn resolve_all_output_root(
+fn resolve_output_root(
     cli_out_dir: Option<&Path>,
     env_out_dir: Option<&Path>,
     exe_path: Option<&Path>,
@@ -160,7 +161,7 @@ fn resolve_all_output_root(
     if let Some(p) = env_out_dir {
         return p.to_path_buf();
     }
-    if let Some(exe) = exe_path {
+    if let Some(exe) = exe_path.filter(|_| cfg!(windows)) {
         if let Some(exe_dir) = exe.parent() {
             if !path_has_node_modules(exe_dir) {
                 if let Some(parent_root) = exe_dir.parent() {
@@ -172,6 +173,10 @@ fn resolve_all_output_root(
         }
     }
     cwd.join("wrapped-output")
+}
+
+fn card_file_name(kind: CardKind, year: i32, stamp: &str) -> String {
+    format!("{}-wrapped_{}_{}.png", kind.key(), year, stamp)
 }
 
 /// Returns `Some(index.ts)` iff `<exe_dir>` has no `node_modules` component AND sibling
@@ -240,25 +245,38 @@ fn empty_zeroed_card_stats(
 
 fn run_single_tool_with_env(
     kind: CardKind,
-    args: &[String],
-    base_opts: &CollectOptions,
-    exe_path: Option<&Path>,
-    allow_interactive_stdin: bool,
+    args: &[OsString],
+    env: &RunEnv,
     out_buf: &mut dyn Write,
     err_buf: &mut dyn Write,
 ) -> ExitCode {
+    let base_opts = match kind {
+        CardKind::Cc => &env.cc_opts,
+        CardKind::Codex => &env.codex_opts,
+        CardKind::Antigravity => &env.agy_opts,
+    };
     let mut year_arg: Option<i32> = None;
     let mut output_path: Option<PathBuf> = None;
+    #[cfg(windows)]
     let mut no_clipboard = false;
     let mut no_cache = base_opts.no_cache;
     let mut json_out = false;
     let mut web_script_to_run: Option<PathBuf> = None;
 
-    let web_script_available = resolve_web_dashboard_script(kind, exe_path);
+    let web_script_available = resolve_web_dashboard_script(kind, env.exe_path.as_deref());
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        if let Some(path) = inline_path(&args[i], "--output=") {
+            output_path = Some(path.into());
+            i += 1;
+            continue;
+        }
+        let Some(arg) = args[i].to_str() else {
+            let _ = writeln!(err_buf, "Invalid option: expected UTF-8");
+            return ExitCode::FAILURE;
+        };
+        match arg {
             "-h" | "--help" => {
                 print_single_help(kind, web_script_available.is_some(), out_buf);
                 return ExitCode::SUCCESS;
@@ -289,7 +307,10 @@ fn run_single_tool_with_env(
                 }
                 output_path = Some(PathBuf::from(&args[i]));
             }
+            #[cfg(windows)]
             "--no-clipboard" | "-NoClipboard" => no_clipboard = true,
+            #[cfg(not(windows))]
+            "--no-clipboard" | "-NoClipboard" => {}
             "--no-cache" | "-NoCache" => no_cache = true,
             "--json" => json_out = true,
             "-w" | "--web" => {
@@ -299,7 +320,7 @@ fn run_single_tool_with_env(
                     let _ = writeln!(
                         err_buf,
                         "Unknown option: {} (--web is unavailable in standalone builds; use --json)",
-                        args[i]
+                        arg
                     );
                     return ExitCode::from(1);
                 }
@@ -313,8 +334,6 @@ fn run_single_tool_with_env(
                             return ExitCode::from(1);
                         }
                     }
-                } else if let Some(rest) = other.strip_prefix("--output=") {
-                    output_path = Some(PathBuf::from(rest));
                 } else {
                     let _ = writeln!(err_buf, "Unknown option: {}", other);
                     return ExitCode::from(1);
@@ -426,6 +445,7 @@ fn run_single_tool_with_env(
         }
     };
 
+    #[cfg(windows)]
     if !no_clipboard {
         match copy_png_and_rgba_to_clipboard(
             &rendered.png,
@@ -442,27 +462,40 @@ fn run_single_tool_with_env(
         }
     }
 
-    if let Some(out) = output_path {
-        if let Some(parent) = out.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        if let Err(e) = fs::write(&out, &rendered.png) {
-            let _ = writeln!(err_buf, "Failed to save {}: {}", out.display(), e);
-            return ExitCode::from(1);
-        }
-        let _ = writeln!(out_buf, "Saved to {}", out.display());
-        return ExitCode::SUCCESS;
-    }
-
-    let default_filename = match kind {
-        CardKind::Cc => format!("cc-wrapped-{}.png", requested_year),
-        CardKind::Codex => format!("codex-wrapped-{}.png", requested_year),
-        CardKind::Antigravity => format!("antigravity-wrapped-{}.png", requested_year),
+    let out = match output_path {
+        Some(path) => path,
+        #[cfg(windows)]
+        None => return prompt_to_save(kind, requested_year, &rendered.png, out_buf, err_buf),
+        #[cfg(not(windows))]
+        None => env
+            .output_root(None)
+            .join(kind.key())
+            .join(card_file_name(kind, requested_year, &format_local_stamp_now())),
     };
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    if let Err(e) = fs::write(&out, &rendered.png) {
+        let _ = writeln!(err_buf, "Failed to save {}: {}", out.display(), e);
+        return ExitCode::from(1);
+    }
+    let _ = writeln!(out_buf, "Saved to {}", out.display());
+    ExitCode::SUCCESS
+}
 
-    if !allow_interactive_stdin || !io::stdin().is_terminal() {
+#[cfg(windows)]
+fn prompt_to_save(
+    kind: CardKind,
+    year: i32,
+    png: &[u8],
+    out_buf: &mut dyn Write,
+    err_buf: &mut dyn Write,
+) -> ExitCode {
+    let default_filename = format!("{}-wrapped-{}.png", kind.key(), year);
+
+    if !io::stdin().is_terminal() {
         let _ = writeln!(out_buf, "Cancelled");
         return ExitCode::SUCCESS;
     }
@@ -478,7 +511,7 @@ fn run_single_tool_with_env(
     if trimmed.is_empty() || trimmed == "y" || trimmed == "yes" {
         if let Some(home) = user_home_dir() {
             let dest = home.join(&default_filename);
-            match fs::write(&dest, &rendered.png) {
+            match fs::write(&dest, png) {
                 Ok(()) => {
                     let _ = writeln!(out_buf, "Saved to {}", dest.display());
                 }
@@ -507,14 +540,24 @@ fn print_single_help(kind: CardKind, has_web: bool, out_buf: &mut dyn Write) {
         out_buf,
         "  --year, -y <YYYY>     Generate wrapped for a specific year (default: current year)"
     );
-    let _ = writeln!(
-        out_buf,
-        "  --output, -o <PATH>   Save PNG directly to the specified path (skips interactive prompt)"
-    );
-    let _ = writeln!(
-        out_buf,
-        "  --no-clipboard        Do not copy the generated PNG to the system clipboard"
-    );
+    if cfg!(windows) {
+        let _ = writeln!(
+            out_buf,
+            "  --output, -o <PATH>   Save PNG directly to the specified path (skips interactive prompt)"
+        );
+        let _ = writeln!(
+            out_buf,
+            "  --no-clipboard        Do not copy the generated PNG to the system clipboard"
+        );
+    } else {
+        let _ = writeln!(
+            out_buf,
+            "  --output, -o <PATH>   Save PNG here (default: ./wrapped-output/{}/ or $WRAPPED_OUT_DIR/{}/)",
+            kind.key(),
+            kind.key()
+        );
+        let _ = writeln!(out_buf, "  --no-clipboard        Already the default (PNG files only)");
+    }
     let _ = writeln!(
         out_buf,
         "  --no-cache            Bypass incremental stat-verified cache (full cold scan)"
@@ -643,12 +686,6 @@ fn print_terminal_summary(stats: &UnifiedCardStats, out_buf: &mut dyn Write) {
     }
 }
 
-fn user_home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeKind {
@@ -671,7 +708,7 @@ pub struct ToolRunOutcome {
     pub write_ms: f64,
 }
 
-struct AllRunEnv {
+struct RunEnv {
     cc_opts: CollectOptions,
     codex_opts: CollectOptions,
     agy_opts: CollectOptions,
@@ -680,14 +717,29 @@ struct AllRunEnv {
     env_out_dir: Option<PathBuf>,
 }
 
-impl AllRunEnv {
+fn env_output_dir(value: OsString) -> Option<PathBuf> {
+    match value.to_str() {
+        Some(dir) => {
+            let dir = dir.trim();
+            (!dir.is_empty()).then(|| PathBuf::from(dir))
+        }
+        None => Some(value.into()),
+    }
+}
+
+impl RunEnv {
+    fn output_root(&self, cli_out_dir: Option<&Path>) -> PathBuf {
+        resolve_output_root(
+            cli_out_dir,
+            self.env_out_dir.as_deref(),
+            self.exe_path.as_deref(),
+            &self.cwd,
+        )
+    }
+
     fn from_process() -> Self {
         let base = CollectOptions::default();
-        let env_out_dir = std::env::var("WRAPPED_OUT_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let env_out_dir = std::env::var_os("WRAPPED_OUT_DIR").and_then(env_output_dir);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
             cc_opts: base.clone(),
@@ -740,18 +792,27 @@ fn print_all_help(out_buf: &mut dyn Write) {
         out_buf,
         "  --out-dir, -o <DIR>   Output root directory (default: ./wrapped-output)"
     );
-    let _ = writeln!(
-        out_buf,
-        "  --no-save             Render to clipboard only without writing PNG files to disk"
-    );
-    let _ = writeln!(
-        out_buf,
-        "  --no-clipboard        Do not copy generated cards to the Windows clipboard"
-    );
-    let _ = writeln!(
-        out_buf,
-        "  --sync-clipboard      Wait synchronously for multi-card Win+V Clipboard History push"
-    );
+    if cfg!(windows) {
+        let _ = writeln!(
+            out_buf,
+            "  --no-save             Render to clipboard only without writing PNG files to disk"
+        );
+        let _ = writeln!(
+            out_buf,
+            "  --no-clipboard        Do not copy generated cards to the Windows clipboard"
+        );
+        let _ = writeln!(
+            out_buf,
+            "  --sync-clipboard      Wait synchronously for multi-card Win+V Clipboard History push"
+        );
+    } else {
+        let _ = writeln!(out_buf, "  --no-clipboard        Already the default (PNG files only)");
+        let _ = writeln!(
+            out_buf,
+            "  --no-save             Requires --no-clipboard for a render-only run without PNG files"
+        );
+        let _ = writeln!(out_buf, "  --sync-clipboard      Unsupported (Windows only)");
+    }
     let _ = writeln!(
         out_buf,
         "  --no-cache            Bypass incremental stat-verified cache (full cold scan)"
@@ -769,8 +830,8 @@ fn print_all_help(out_buf: &mut dyn Write) {
 }
 
 fn run_all_parallel_with_env(
-    args: &[String],
-    env: &AllRunEnv,
+    args: &[OsString],
+    env: &RunEnv,
     out_buf: &mut dyn Write,
     err_buf: &mut dyn Write,
 ) -> ExitCode {
@@ -788,7 +849,20 @@ fn run_all_parallel_with_env(
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        if let Some(path) = inline_path(&args[i], "--out-dir=")
+            .or_else(|| inline_path(&args[i], "--output="))
+        {
+            if nonblank_path(path) {
+                out_root_arg = Some(path.into());
+            }
+            i += 1;
+            continue;
+        }
+        let Some(arg) = args[i].to_str() else {
+            let _ = writeln!(err_buf, "Invalid argument: expected UTF-8");
+            return ExitCode::FAILURE;
+        };
+        match arg {
             "-h" | "--help" => {
                 print_all_help(out_buf);
                 return ExitCode::SUCCESS;
@@ -817,7 +891,7 @@ fn run_all_parallel_with_env(
                     let _ = writeln!(err_buf, "Missing value for --out-dir");
                     return ExitCode::from(1);
                 }
-                if !args[i].trim().is_empty() {
+                if nonblank_path(&args[i]) {
                     out_root_arg = Some(PathBuf::from(&args[i]));
                 }
             }
@@ -827,7 +901,11 @@ fn run_all_parallel_with_env(
                     let _ = writeln!(err_buf, "Missing value for --stamp");
                     return ExitCode::from(1);
                 }
-                stamp_arg = Some(args[i].clone());
+                let Some(stamp) = args[i].to_str() else {
+                    let _ = writeln!(err_buf, "Invalid --stamp: expected UTF-8");
+                    return ExitCode::FAILURE;
+                };
+                stamp_arg = Some(stamp.to_owned());
             }
             "--no-cache" | "-NoCache" => no_cache = true,
             "--no-clipboard" | "-NoClipboard" => no_clipboard = true,
@@ -843,13 +921,6 @@ fn run_all_parallel_with_env(
                             let _ = writeln!(err_buf, "{}", msg);
                             return ExitCode::from(1);
                         }
-                    }
-                } else if let Some(rest) = other
-                    .strip_prefix("--out-dir=")
-                    .or_else(|| other.strip_prefix("--output="))
-                {
-                    if !rest.trim().is_empty() {
-                        out_root_arg = Some(PathBuf::from(rest));
                     }
                 } else if let Some(rest) = other.strip_prefix("--stamp=") {
                     stamp_arg = Some(rest.to_string());
@@ -870,6 +941,22 @@ fn run_all_parallel_with_env(
         i += 1;
     }
 
+    if !cfg!(windows) {
+        if sync_clipboard {
+            let _ = writeln!(err_buf, "--sync-clipboard is only supported on Windows.");
+            return ExitCode::FAILURE;
+        }
+        if no_save && !no_clipboard {
+            let _ = writeln!(
+                err_buf,
+                "Clipboard output is unavailable. Omit --no-save to save PNGs or use \
+                 --no-save --no-clipboard for a render-only run."
+            );
+            return ExitCode::FAILURE;
+        }
+        no_clipboard = true;
+    }
+
     let mut cc_opts = env.cc_opts.clone();
     let mut codex_opts = env.codex_opts.clone();
     let mut agy_opts = env.agy_opts.clone();
@@ -888,12 +975,7 @@ fn run_all_parallel_with_env(
     let now_local_ymd = utc_ms_to_local_ymd(now_ms);
     let year = year_arg.unwrap_or(now_local_ymd.0);
 
-    let out_root = resolve_all_output_root(
-        out_root_arg.as_deref(),
-        env.env_out_dir.as_deref(),
-        env.exe_path.as_deref(),
-        &env.cwd,
-    );
+    let out_root = env.output_root(out_root_arg.as_deref());
     let stamp = stamp_arg.unwrap_or_else(format_local_stamp_now);
 
     if year > now_local_ymd.0 {
@@ -945,18 +1027,21 @@ fn run_all_parallel_with_env(
         .zip(daily.par_iter_mut())
         .map(|(&(kind, opts), rates)| {
             let out_dir = (!no_save).then(|| out_root.join(kind.key()));
-            execute_one_card(
+            let (outcome, card, stats) = execute_one_card(
                 kind, year, opts, now_local_ymd, out_dir.as_deref(), &stamp,
                 token_rate.then_some(rates),
-            )
+            );
+            // Release the PNG and RGBA buffers as soon as file-only output is complete.
+            (outcome, card.filter(|_| !no_clipboard), stats)
         })
         .collect();
     if token_rate {
         let dir = (!no_save).then(|| out_root.join("token-rate"));
         let (outcome, card) = execute_rate_chart(year, now_ms, daily, dir.as_deref(), &stamp);
-        results.push((outcome, card, None));
+        results.push((outcome, card.filter(|_| !no_clipboard), None));
     }
 
+    #[cfg(windows)]
     let succeeded_cards: Vec<&RenderedCard> = results
         .iter()
         .filter_map(|(outcome, maybe_rendered, _)| {
@@ -968,10 +1053,12 @@ fn run_all_parallel_with_env(
         })
         .collect();
 
-    let mut clipboard_ms = 0.0;
-    let mut copied_count = 0usize;
-    let mut history_multi_used = false;
+    #[cfg(windows)]
+    let (mut clipboard_ms, mut copied_count, mut history_multi_used) = (0.0, 0usize, false);
+    #[cfg(not(windows))]
+    let (clipboard_ms, copied_count) = (0.0, 0usize);
 
+    #[cfg(windows)]
     if !no_clipboard && !succeeded_cards.is_empty() {
         let cb_t0 = Instant::now();
         let card_refs = succeeded_cards;
@@ -1057,6 +1144,11 @@ fn run_all_parallel_with_env(
         return exit_code;
     }
 
+    let unsaved = if copied_count == 0 {
+        "not saved or copied"
+    } else {
+        "clipboard only"
+    };
     for (outcome, _, maybe_stats) in &results {
         let _ = writeln!(out_buf, "  ---------------- {} ----------------", outcome.name);
         match outcome.outcome_kind {
@@ -1086,7 +1178,7 @@ fn run_all_parallel_with_env(
                 } else {
                     let _ = writeln!(
                         out_buf,
-                        "  [OK] Rendered (clipboard only)   1500x1400, {:.0} KB ({:.1} ms)\n",
+                        "  [OK] Rendered ({unsaved})   1500x1400, {:.0} KB ({:.1} ms)\n",
                         kb, card_ms
                     );
                 }
@@ -1106,11 +1198,15 @@ fn run_all_parallel_with_env(
     for (outcome, _, _) in &results {
         match outcome.outcome_kind {
             OutcomeKind::Generated => {
-                let target = outcome
-                    .file_name
-                    .as_deref()
-                    .unwrap_or("clipboard only (--no-save)");
-                let _ = writeln!(out_buf, "    [OK]   {:<12} -> {}", outcome.name, target);
+                if let Some(target) = &outcome.file_name {
+                    let _ = writeln!(out_buf, "    [OK]   {:<12} -> {}", outcome.name, target);
+                } else {
+                    let _ = writeln!(
+                        out_buf,
+                        "    [OK]   {:<12} -> {unsaved} (--no-save)",
+                        outcome.name
+                    );
+                }
             }
             OutcomeKind::SkippedNoData | OutcomeKind::SkippedNoActivity => {
                 let _ = writeln!(
@@ -1131,6 +1227,7 @@ fn run_all_parallel_with_env(
     if !no_save {
         let _ = writeln!(out_buf, "  Output: {}", out_root.display());
     }
+    #[cfg(windows)]
     if copied_count > 0 {
         if let Some((top, _, _)) = results.iter().rev().find(|(_, card, _)| card.is_some()) {
             if history_multi_used && copied_count >= 2 {
@@ -1353,7 +1450,7 @@ fn execute_one_card(
             Some(stats),
         );
     }
-    let fname = format!("{}-wrapped_{}_{}.png", kind.key(), year, stamp);
+    let fname = card_file_name(kind, year, stamp);
     let fpath = dir.join(&fname);
     if let Err(e) = fs::write(&fpath, &rendered.png) {
         return (
@@ -1391,26 +1488,6 @@ fn execute_one_card(
     )
 }
 
-fn format_local_stamp_now() -> String {
-    use windows_sys::Win32::Foundation::SYSTEMTIME;
-    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    let mut st = SYSTEMTIME {
-        wYear: 0,
-        wMonth: 0,
-        wDayOfWeek: 0,
-        wDay: 0,
-        wHour: 0,
-        wMinute: 0,
-        wSecond: 0,
-        wMilliseconds: 0,
-    };
-    unsafe { GetLocalTime(&mut st) };
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1443,8 +1520,25 @@ mod tests {
         }
     }
 
-    fn svec(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
+    fn svec<'a, S: From<&'a str>>(items: &[&'a str]) -> Vec<S> {
+        items.iter().copied().map(S::from).collect()
+    }
+
+    fn fixture_env(root: &Path) -> RunEnv {
+        let opts = |name: &str| CollectOptions {
+            custom_root: Some(root.join(name)),
+            cache_dir: Some(root.join("cache")),
+            no_cache: true,
+            reference_now_ms: parse_iso_timestamp_ms(b"2026-12-07T12:00:00Z"),
+        };
+        RunEnv {
+            cc_opts: opts("cc"),
+            codex_opts: opts("codex"),
+            agy_opts: opts("agy"),
+            exe_path: None,
+            cwd: root.to_owned(),
+            env_out_dir: None,
+        }
     }
 
     fn seed_cc_fixture(root: &Path) {
@@ -1493,7 +1587,7 @@ mod tests {
             no_cache: false,
             reference_now_ms: parse_iso_timestamp_ms(b"2026-10-11T12:00:00Z"),
         };
-        let env = AllRunEnv {
+        let env = RunEnv {
             cc_opts: opts("cc"), codex_opts: opts("codex"), agy_opts: opts("agy"),
             exe_path: None, cwd: root.to_owned(), env_out_dir: Some(root.join("out")),
         };
@@ -1508,11 +1602,18 @@ mod tests {
         seed_cc_fixture(&root.join("cc"));
         seed_codex_fixture(&root.join("codex"));
         seed_agy_fixture(&root.join("agy"));
-        let opts = ["--stamp", "test", "--json-timings", "--no-clipboard"];
+        let mut opts = vec!["--stamp", "test", "--json-timings"];
+        if cfg!(windows) {
+            opts.push("--no-clipboard");
+        }
         let (code, text) = run(&opts);
         assert_eq!(code, ExitCode::SUCCESS, "{text}");
         let baseline: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(baseline["cards"].as_array().unwrap().len(), 3);
+        assert_eq!(baseline["noClipboard"], true);
+        assert_eq!(baseline["syncClipboard"], false);
+        assert_eq!(baseline["copiedCount"], 0);
+        assert_eq!(baseline["clipboardMs"], 0.0);
         assert!(!root.join("out/token-rate").exists());
         let read_card = |key: &str| {
             let stem = if key == "token-rate" { key.to_owned() } else { format!("{key}-wrapped") };
@@ -1524,7 +1625,7 @@ mod tests {
         let originals = clients.map(read_card);
         let mut prior = None;
         for flag in ["-t", "--token-rate", "-t"] {
-            let mut args = opts.to_vec();
+            let mut args = opts.clone();
             args.push(flag);
             if flag == "--token-rate" { args.push("--no-cache"); }
             let (code, text) = run(&args);
@@ -1545,15 +1646,29 @@ mod tests {
             assert_eq!(run(&["-t", removed, "--no-clipboard"]).0, ExitCode::FAILURE);
         }
         let none = root.join("none");
-        assert_eq!(run(&["-t","--no-save","--no-clipboard","-o",none.to_str().unwrap()]).0, ExitCode::SUCCESS);
+        let (code, text) = run(&["-t", "--no-save", "--no-clipboard", "-o", none.to_str().unwrap()]);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(text.contains("not saved or copied"));
+        assert!(!text.contains("clipboard only"));
+        assert!(!text.contains("Ctrl+V"));
         assert!(!none.exists());
     }
 
     #[test]
     fn test_argv0_stem_and_subcommand_dispatch() {
+        #[cfg(windows)]
         assert_eq!(
             classify_cli_args(&svec(&["agent-wrapped.exe", "--internal-clipboard-push"])),
             CliDispatch::InternalClipboardPush
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            classify_cli_args(&svec(&["agent-wrapped", "--internal-clipboard-push"])),
+            CliDispatch::All(svec(&["--internal-clipboard-push"]))
+        );
+        assert_eq!(
+            classify_cli_args(&svec(&["/usr/local/bin/cc-wrapped", "--json"])),
+            CliDispatch::Single(CardKind::Cc, svec(&["--json"]))
         );
         assert_eq!(
             classify_cli_args(&svec(&["agent-wrapped.exe", "cc", "--json"])),
@@ -1577,6 +1692,7 @@ mod tests {
         );
 
         // argv[0] stem fallbacks when no subcommand is given
+        #[cfg(windows)]
         assert_eq!(
             classify_cli_args(&svec(&["C:\\bin\\cc-wrapped-noyrlimit.exe", "--json"])),
             CliDispatch::Single(CardKind::Cc, svec(&["--json"]))
@@ -1612,19 +1728,23 @@ mod tests {
         fs::write(local_wrapped.join("Wrapped.bat"), "@echo off\r\n").unwrap();
 
         assert_eq!(
-            resolve_all_output_root(None, None, Some(&local_bin_exe), &cwd),
-            local_wrapped.join("output")
+            resolve_output_root(None, None, Some(&local_bin_exe), &cwd),
+            if cfg!(windows) {
+                local_wrapped.join("output")
+            } else {
+                cwd.join("wrapped-output")
+            }
         );
 
         // Priority 1 overrides Priority 2
         let explicit = base.path().join("explicit-out");
         let env_dir = base.path().join("env-out");
         assert_eq!(
-            resolve_all_output_root(Some(&explicit), Some(&env_dir), Some(&local_bin_exe), &cwd),
+            resolve_output_root(Some(&explicit), Some(&env_dir), Some(&local_bin_exe), &cwd),
             explicit
         );
         assert_eq!(
-            resolve_all_output_root(None, Some(&env_dir), Some(&local_bin_exe), &cwd),
+            resolve_output_root(None, Some(&env_dir), Some(&local_bin_exe), &cwd),
             env_dir
         );
 
@@ -1638,7 +1758,7 @@ mod tests {
         fs::create_dir_all(npx_exe.parent().unwrap()).unwrap();
         fs::write(npx_root.join("Wrapped.bat"), "@echo off\r\n").unwrap();
         assert_eq!(
-            resolve_all_output_root(None, None, Some(&npx_exe), &cwd),
+            resolve_output_root(None, None, Some(&npx_exe), &cwd),
             cwd.join("wrapped-output")
         );
 
@@ -1667,14 +1787,7 @@ mod tests {
     #[test]
     fn test_single_tool_json_on_missing_data_and_year_validation() {
         let missing = TempDir::new("missing-single");
-        let non_existent = missing.path().join("does-not-exist");
-        let ref_now = parse_iso_timestamp_ms(b"2026-12-07T12:00:00Z").unwrap();
-        let opts = CollectOptions {
-            custom_root: Some(non_existent),
-            cache_dir: None,
-            no_cache: true,
-            reference_now_ms: Some(ref_now),
-        };
+        let env = fixture_env(missing.path());
 
         for kind in [CardKind::Cc, CardKind::Codex, CardKind::Antigravity] {
             let mut out = Vec::new();
@@ -1682,9 +1795,7 @@ mod tests {
             let code = run_single_tool_with_env(
                 kind,
                 &svec(&["--json", "--year=2026", "--no-clipboard"]),
-                &opts,
-                None,
-                false,
+                &env,
                 &mut out,
                 &mut err,
             );
@@ -1704,13 +1815,174 @@ mod tests {
         let bad = run_single_tool_with_env(
             CardKind::Cc,
             &svec(&["--year=2019"]),
-            &opts,
-            None,
-            false,
+            &env,
             &mut out,
             &mut err,
         );
         assert_eq!(bad, ExitCode::from(1));
+    }
+
+    #[test]
+    fn output_paths_survive_dispatch_and_override_the_environment() {
+        let sb = TempDir::new("native-paths");
+        let mut env = fixture_env(sb.path());
+        seed_cc_fixture(&sb.path().join("cc"));
+        #[cfg(target_os = "linux")]
+        let root = {
+            use std::os::unix::ffi::OsStrExt;
+            sb.path().join(OsStr::from_bytes(b"cards \xff"))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let root = sb.path().join("cards \u{03bb}");
+        env.env_out_dir = env_output_dir(root.join("env").into_os_string());
+
+        for (option, name) in [("", "env"), ("--out-dir", "separate"), ("--output=", "inline")] {
+            let dir = root.join(name);
+            let mut args: Vec<OsString> = svec(&["--stamp=test", "--no-clipboard"]);
+            if option.ends_with('=') {
+                let mut arg = OsString::from(option);
+                arg.push(&dir);
+                args.push(arg);
+            } else if !option.is_empty() {
+                args.extend([option.into(), dir.clone().into_os_string()]);
+            }
+            let mut err = Vec::new();
+            let code = run_all_parallel_with_env(&args, &env, &mut io::sink(), &mut err);
+            assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+            assert!(dir.join("cc/cc-wrapped_2026_test.png").is_file());
+        }
+        let png = root.join("single.png");
+        let argv = [
+            root.join("cc-wrapped").into_os_string(),
+            "--no-clipboard".into(),
+            "-o".into(),
+            png.clone().into_os_string(),
+        ];
+        let (kind, args) = split_cli_args(&argv);
+        assert_eq!(kind, Some(CardKind::Cc));
+        let mut err = Vec::new();
+        let code = run_single_tool_with_env(kind.unwrap(), args, &env, &mut io::sink(), &mut err);
+        assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+        assert!(fs::read(png).unwrap().starts_with(b"\x89PNG"));
+        assert!(!sb.path().join("wrapped-output").exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn non_unicode_paths_are_preserved_but_text_options_fail_cleanly() {
+        #[cfg(unix)]
+        let raw = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"dir-\xff".to_vec())
+        };
+        #[cfg(windows)]
+        let raw = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xd800])
+        };
+        assert!(raw.to_str().is_none());
+        assert!(nonblank_path(&raw));
+        assert_eq!(env_output_dir(raw.clone()), Some(PathBuf::from(&raw)));
+        assert_eq!(env_output_dir("  ".into()), None);
+        assert_eq!(env_output_dir("  cards  ".into()), Some("cards".into()));
+        #[cfg(unix)]
+        for prefix in ["--out-dir=", "--output="] {
+            let mut arg = OsString::from(prefix);
+            arg.push(&raw);
+            assert_eq!(inline_path(&arg, prefix), Some(raw.as_os_str()));
+        }
+
+        let sb = TempDir::new("invalid-text");
+        let env = fixture_env(sb.path());
+        for args in [
+            vec!["--year".into(), raw.clone()],
+            vec!["--stamp".into(), raw.clone()],
+            vec![raw],
+        ] {
+            let mut err = Vec::new();
+            let code = run_all_parallel_with_env(&args, &env, &mut io::sink(), &mut err);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(String::from_utf8(err).unwrap().contains("UTF-8"));
+        }
+        assert_eq!(fs::read_dir(sb.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn single_output_overrides_default_and_reports_write_errors() {
+        let sb = TempDir::new("single-output");
+        let mut env = fixture_env(sb.path());
+        seed_cc_fixture(&sb.path().join("cc"));
+        let default_dir = sb.path().join("unused");
+        env.env_out_dir = Some(default_dir.clone());
+        let explicit = sb.path().join("custom dir/card.png");
+        let run = |path: &Path| {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_single_tool_with_env(
+                CardKind::Cc,
+                &svec(&["--no-clipboard", "-o", path.to_str().unwrap()]),
+                &env,
+                &mut out,
+                &mut err,
+            );
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+        let (code, out, err) = run(&explicit);
+        assert_eq!(code, ExitCode::SUCCESS, "{err}");
+        assert!(out.contains("Saved to"));
+        assert!(!out.contains("clipboard"));
+        assert!(fs::read(&explicit).unwrap().starts_with(b"\x89PNG"));
+        let (code, _, err) = run(&explicit.join("blocked.png"));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(err.contains("Failed to save"));
+        assert!(!default_dir.exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn single_client_saves_without_a_terminal_or_clipboard() {
+        let sb = TempDir::new("single-default");
+        let mut env = fixture_env(sb.path());
+        seed_cc_fixture(&sb.path().join("cc"));
+        seed_codex_fixture(&sb.path().join("codex"));
+        seed_agy_fixture(&sb.path().join("agy"));
+        for kind in [CardKind::Cc, CardKind::Codex, CardKind::Antigravity] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_single_tool_with_env(kind, &[], &env, &mut out, &mut err);
+            assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+            let text = String::from_utf8(out).unwrap();
+            assert!(!text.contains("clipboard"));
+            assert!(!text.contains("Cancelled"));
+            let root = if kind == CardKind::Cc { "wrapped-output" } else { "custom" };
+            let dir = sb.path().join(root).join(kind.key());
+            let mut files = fs::read_dir(dir).unwrap();
+            let png = files.next().unwrap().unwrap().path();
+            assert!(files.next().is_none());
+            assert!(text.contains(&format!("Saved to {}", png.display())));
+            assert!(fs::read(png).unwrap().starts_with(b"\x89PNG"));
+            env.env_out_dir = Some(sb.path().join("custom"));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn clipboard_only_options_fail_before_collecting_or_writing() {
+        let sb = TempDir::new("no-clipboard");
+        let env = fixture_env(sb.path());
+        for (flag, hint) in [
+            ("--no-save", "--no-save --no-clipboard"),
+            ("--sync-clipboard", "Windows"),
+            ("--internal-clipboard-push", "Unknown argument"),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_all_parallel_with_env(&svec(&[flag]), &env, &mut out, &mut err);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(out.is_empty());
+            assert!(String::from_utf8(err).unwrap().contains(hint));
+        }
+        assert_eq!(fs::read_dir(sb.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1742,7 +2014,7 @@ mod tests {
                 no_cache: true,
                 reference_now_ms: Some(ref_now),
             };
-            let env = AllRunEnv {
+            let env = RunEnv {
                 cc_opts: make_opts(cc_root),
                 codex_opts: make_opts(codex_root),
                 agy_opts: make_opts(agy_root),
@@ -1856,7 +2128,7 @@ mod tests {
             reference_now_ms: Some(ref_now),
         };
 
-        let env_skip = AllRunEnv {
+        let env_skip = RunEnv {
             cc_opts: make_opts(cc_root.clone()),
             codex_opts: make_opts(sb.path().join("no-codex")),
             agy_opts: make_opts(sb.path().join("no-agy")),
@@ -1885,7 +2157,7 @@ mod tests {
         let blocker_file = sb.path().join("blocker-file");
         fs::write(&blocker_file, b"not a directory").unwrap();
 
-        let env_fail = AllRunEnv {
+        let env_fail = RunEnv {
             cc_opts: make_opts(active_cc),
             codex_opts: make_opts(sb.path().join("no-codex")),
             agy_opts: make_opts(sb.path().join("no-agy")),
@@ -1902,7 +2174,7 @@ mod tests {
                 "--no-clipboard",
             ]);
             if let Some(f) = extra_flag {
-                args.push(f.to_string());
+                args.push(f.into());
             }
             let mut f_out = Vec::new();
             let mut f_err = Vec::new();

@@ -1,5 +1,9 @@
+use crate::common::files::{
+    fixed_metadata, is_dir, is_file, mtime_100ns, open_shared_seq, read_at, read_exact_at_offset,
+    read_shared_bytes, write_cache,
+};
 use crate::common::{
-    format_number_full, CardKind, CollectOptions, InsightRow, ModelStat, ProviderStat,
+    format_number_full, user_home_dir, CardKind, CollectOptions, InsightRow, ModelStat, ProviderStat,
     UnifiedCardStats,
 };
 use crate::dates::{
@@ -14,12 +18,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
-const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 const CLAUDE_PROJECTS_DIR: &str = "projects";
 const CLAUDE_STATS_CACHE_FILENAME: &str = "stats-cache.json";
@@ -28,7 +29,8 @@ const CLAUDE_HISTORY_FILENAME: &str = "history.jsonl";
 const SPLIT_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const CHUNK_SIZE_BYTES: u64 = 2 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 8] = b"CCWRAPC2";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION_WITHOUT_HISTORY_PATH: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 const NON_PROMPT_PREFIXES: &[&[u8]] = &[
     b"<local-command-",
@@ -51,11 +53,8 @@ struct ClaudePaths {
     history_path: PathBuf,
 }
 
-fn user_home_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+fn claude_home() -> PathBuf {
+    user_home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn resolve_abs(p: &Path) -> PathBuf {
@@ -69,7 +68,7 @@ fn resolve_abs(p: &Path) -> PathBuf {
 }
 
 fn canonical_or_self(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    fs::canonicalize(p).unwrap_or_else(|_| resolve_abs(p))
 }
 
 fn get_claude_base_candidates(opts: &CollectOptions) -> Vec<PathBuf> {
@@ -77,8 +76,11 @@ fn get_claude_base_candidates(opts: &CollectOptions) -> Vec<PathBuf> {
         return vec![resolve_abs(custom)];
     }
 
-    let configured = std::env::var(CLAUDE_CONFIG_DIR_ENV).unwrap_or_default();
-    let trimmed_cfg = configured.trim();
+    let configured = std::env::var_os(CLAUDE_CONFIG_DIR_ENV).unwrap_or_default();
+    let Some(config) = configured.to_str() else {
+        return vec![resolve_abs(Path::new(&configured))];
+    };
+    let trimmed_cfg = config.trim();
     let raw_entries: Vec<PathBuf> = if !trimmed_cfg.is_empty() {
         trimmed_cfg
             .split(',')
@@ -87,7 +89,7 @@ fn get_claude_base_candidates(opts: &CollectOptions) -> Vec<PathBuf> {
             .map(|s| resolve_abs(Path::new(s)))
             .collect()
     } else {
-        let home = user_home_dir();
+        let home = claude_home();
         vec![
             home.join(".config").join("claude"),
             home.join(".claude"),
@@ -125,25 +127,25 @@ fn resolve_claude_paths_from_candidates(base_candidates: Vec<PathBuf>) -> Claude
         .first()
         .cloned()
         .or_else(|| base_candidates.first().cloned())
-        .unwrap_or_else(|| user_home_dir().join(".config").join("claude"));
+        .unwrap_or_else(|| claude_home().join(".config").join("claude"));
 
     let stats_cache_path = existing_bases
         .iter()
         .map(|b| b.join(CLAUDE_STATS_CACHE_FILENAME))
-        .find(|p| p.is_file())
+        .find(|p| is_file(p))
         .unwrap_or_else(|| fallback_base.join(CLAUDE_STATS_CACHE_FILENAME));
 
     let history_path = existing_bases
         .iter()
         .map(|b| b.join(CLAUDE_HISTORY_FILENAME))
-        .find(|p| p.is_file())
+        .find(|p| is_file(p))
         .unwrap_or_else(|| fallback_base.join(CLAUDE_HISTORY_FILENAME));
 
     let mut project_roots = Vec::with_capacity(existing_bases.len());
     let mut seen_roots = FxHashSet::default();
     for base in &existing_bases {
         let proj = base.join(CLAUDE_PROJECTS_DIR);
-        if proj.is_dir() {
+        if is_dir(&proj) {
             let canon = canonical_or_self(&proj);
             if seen_roots.insert(canon.clone()) {
                 project_roots.push(canon);
@@ -159,50 +161,19 @@ fn resolve_claude_paths_from_candidates(base_candidates: Vec<PathBuf>) -> Claude
     }
 }
 
-fn open_shared_read(path: &Path) -> std::io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-        .open(path)
-}
-
-fn read_shared_to_vec(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = open_shared_read(path)?;
-    let hint = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    let mut buf = Vec::with_capacity(hint);
-    file.read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
 pub fn check_cc_data_exists(opts: &CollectOptions) -> bool {
     claude_paths_have_data(&get_claude_paths(opts))
 }
 
 fn claude_paths_have_data(paths: &ClaudePaths) -> bool {
     !paths.project_roots.is_empty()
-        || paths.stats_cache_path.is_file()
-        || paths.history_path.is_file()
+        || is_file(&paths.stats_cache_path)
+        || is_file(&paths.history_path)
         || paths.existing_bases.iter().any(|b| {
-            b.join(CLAUDE_PROJECTS_DIR).is_dir()
-                || b.join(CLAUDE_STATS_CACHE_FILENAME).is_file()
-                || b.join(CLAUDE_HISTORY_FILENAME).is_file()
+            is_dir(&b.join(CLAUDE_PROJECTS_DIR))
+                || is_file(&b.join(CLAUDE_STATS_CACHE_FILENAME))
+                || is_file(&b.join(CLAUDE_HISTORY_FILENAME))
         })
-}
-
-fn read_exact_at_offset(file: &fs::File, mut buf: &mut [u8], mut offset: u64) -> bool {
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
-            Ok(0) => return false,
-            Ok(n) => {
-                buf = &mut buf[n..];
-                offset += n as u64;
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return false,
-        }
-    }
-    true
 }
 
 // ============================================================================
@@ -291,7 +262,7 @@ struct ClaudeStatsCache {
 }
 
 fn load_stats_cache(path: &Path) -> ClaudeStatsCache {
-    let Ok(bytes) = read_shared_to_vec(path) else {
+    let Ok(bytes) = read_shared_bytes(path) else {
         return ClaudeStatsCache::default();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
@@ -324,10 +295,8 @@ fn parse_history_timestamp_ms(val: &serde_json::Value) -> Option<i64> {
     }
 }
 
-fn collect_projects_count(history_path: &Path, year: i32) -> u64 {
-    let Ok(bytes) = read_shared_to_vec(history_path) else {
-        return 0;
-    };
+fn collect_projects_count(history_path: &Path, year: i32) -> Option<u64> {
+    let bytes = read_shared_bytes(history_path).ok()?;
     let mut projects = FxHashSet::default();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -355,7 +324,7 @@ fn collect_projects_count(history_path: &Path, year: i32) -> u64 {
             }
         }
     }
-    projects.len() as u64
+    Some(projects.len() as u64)
 }
 
 // ============================================================================
@@ -643,17 +612,13 @@ fn list_jsonl_files_seq(dir: &Path, out: &mut Vec<FileMeta>) {
         if ft.is_dir() {
             list_jsonl_files_seq(&path, out);
         } else if ft.is_file() {
-            let is_jsonl = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(".jsonl"))
-                .unwrap_or(false);
+            let is_jsonl = path.as_os_str().as_encoded_bytes().ends_with(b".jsonl");
             if is_jsonl {
                 if let Ok(md) = entry.metadata() {
                     out.push(FileMeta {
                         path,
-                        size: md.file_size(),
-                        mtime_ticks: md.last_write_time(),
+                        size: md.len(),
+                        mtime_ticks: mtime_100ns(&md),
                     });
                 }
             }
@@ -681,17 +646,13 @@ fn list_jsonl_files_fast(root: &Path) -> Vec<FileMeta> {
             dir_indices.push(items.len());
             items.push(TopItem::Dir(path));
         } else if ft.is_file() {
-            let is_jsonl = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(".jsonl"))
-                .unwrap_or(false);
+            let is_jsonl = path.as_os_str().as_encoded_bytes().ends_with(b".jsonl");
             if is_jsonl {
                 if let Ok(md) = entry.metadata() {
                     items.push(TopItem::File(FileMeta {
                         path,
-                        size: md.file_size(),
-                        mtime_ticks: md.last_write_time(),
+                        size: md.len(),
+                        mtime_ticks: mtime_100ns(&md),
                     }));
                 }
             }
@@ -2857,9 +2818,9 @@ impl CompactEntry {
 // Multi-Threaded LPT Scanner over Arbitrary Subset of Files
 // ============================================================================
 
-fn scan_files_parallel(files: &[FileMeta], year: i32) -> Vec<FileSummary> {
+fn scan_files_parallel(files: &[FileMeta], year: i32) -> (Vec<FileSummary>, bool) {
     if files.is_empty() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
 
     // 1. Open >2 MiB files once and find \n-aligned 2 MiB chunk boundaries via tiny 64 KiB boundary probes (zero mmap, zero TLB shootdowns!)
@@ -2870,7 +2831,7 @@ fn scan_files_parallel(files: &[FileMeta], year: i32) -> Vec<FileSummary> {
             if fm.size <= SPLIT_THRESHOLD_BYTES {
                 return None;
             }
-            let f = open_shared_read(&fm.path).ok()?;
+            let f = open_shared_seq(&fm.path).ok()?;
             let mut ranges = Vec::with_capacity(((fm.size / CHUNK_SIZE_BYTES) as usize) + 2);
             let mut probe = vec![0u8; PROBE_LEN];
             let mut pos = 0u64;
@@ -2883,7 +2844,7 @@ fn scan_files_parallel(files: &[FileMeta], year: i32) -> Vec<FileSummary> {
                 let mut end = fm.size;
                 while search_at < fm.size {
                     let to_read = ((fm.size - search_at) as usize).min(PROBE_LEN);
-                    match f.seek_read(&mut probe[..to_read], search_at) {
+                    match read_at(&f, &mut probe[..to_read], search_at) {
                         Ok(0) => break,
                         Ok(n) => {
                             if let Some(off) = memchr(b'\n', &probe[..n]) {
@@ -2976,32 +2937,26 @@ fn scan_files_parallel(files: &[FileMeta], year: i32) -> Vec<FileSummary> {
                     let wi = sched_ref[t];
                     let wc = &work_ref[wi];
                     let chunk_len = (wc.end - wc.start) as usize;
-                    let summary = if chunk_len == 0 {
-                        ChunkSummary::new()
-                    } else if let Some((ref lf, _)) = large_ref[wc.file_idx] {
-                        if read_buf.len() < chunk_len {
-                            read_buf.resize(chunk_len, 0);
-                        }
-                        if read_exact_at_offset(lf, &mut read_buf[..chunk_len], wc.start) {
-                            scan_bytes_slice(&read_buf[..chunk_len], year)
+                    if read_buf.len() < chunk_len {
+                        read_buf.resize(chunk_len, 0);
+                    }
+                    let buf = &mut read_buf[..chunk_len];
+                    if chunk_len > 0 {
+                        let single;
+                        let file = if let Some((ref lf, _)) = large_ref[wc.file_idx] {
+                            lf
                         } else {
-                            ChunkSummary::new()
+                            let Ok(f) = open_shared_seq(&files_ref[wc.file_idx].path) else {
+                                continue;
+                            };
+                            single = f;
+                            &single
+                        };
+                        if !read_exact_at_offset(file, buf, wc.start) {
+                            continue;
                         }
-                    } else {
-                        let fm = &files_ref[wc.file_idx];
-                        if read_buf.len() < chunk_len {
-                            read_buf.resize(chunk_len, 0);
-                        }
-                        if let Ok(f) = open_shared_read(&fm.path) {
-                            if read_exact_at_offset(&f, &mut read_buf[..chunk_len], 0) {
-                                scan_bytes_slice(&read_buf[..chunk_len], year)
-                            } else {
-                                ChunkSummary::new()
-                            }
-                        } else {
-                            ChunkSummary::new()
-                        }
-                    };
+                    }
+                    let summary = scan_bytes_slice(buf, year);
                     let slot_idx = offsets_ref[wc.file_idx] + wc.chunk_in_file;
                     unsafe {
                         *ptr_ref.0.add(slot_idx) = Some(summary);
@@ -3016,19 +2971,23 @@ fn scan_files_parallel(files: &[FileMeta], year: i32) -> Vec<FileSummary> {
         .iter()
         .map(|&cnt| Vec::with_capacity(cnt))
         .collect();
+    let mut complete = true;
     for (fidx, &cnt) in chunks_per_file.iter().enumerate() {
         let base = file_chunk_offsets[fidx];
         for c in 0..cnt {
             if let Some(ch) = chunk_outputs[base + c].take() {
                 per_file_chunks[fidx].push(ch);
+            } else {
+                complete = false;
             }
         }
     }
 
-    per_file_chunks
+    let summaries = per_file_chunks
         .into_par_iter()
         .map(merge_chunks_into_file_summary)
-        .collect()
+        .collect();
+    (summaries, complete)
 }
 
 // ============================================================================
@@ -3468,33 +3427,37 @@ fn decode_merged_summary(r: &mut BinReader) -> Option<MergedUsageSummary> {
 fn roots_fingerprint(roots: &[PathBuf]) -> u128 {
     let mut combined = Vec::new();
     for r in roots {
-        combined.extend_from_slice(r.to_string_lossy().as_bytes());
+        combined.extend_from_slice(r.as_os_str().as_encoded_bytes());
         combined.push(b'\0');
     }
     hash128_bytes(&combined)
 }
 
+// A base supplying history.jsonl may have no projects/ directory. Keep its
+// identity separate so changing history can reuse verified project summaries.
+struct CacheKey<'a> {
+    roots_fp: u128,
+    history_path: &'a [u8],
+}
+
 fn write_cache_file(
     cache_path: &Path,
     year: i32,
-    roots_fp: u128,
+    key: &CacheKey<'_>,
     history_meta: (bool, u64, u64, u64), // (exists, size, mtime_ticks, projects_count)
     files: &[FileMeta],
     summaries: &[FileSummary],
     merged: &MergedUsageSummary,
 ) {
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
     let encoded_blobs: Vec<Vec<u8>> = summaries.par_iter().map(encode_file_summary).collect();
     let mut header = BinWriter::with_capacity(files.len() * 140 + 8192);
     // Reserve 16 bytes: magic(8) + version(4) + header_len(4)
     header.buf.extend_from_slice(CACHE_MAGIC);
     header.u32(CACHE_VERSION);
     header.u32(0); // placeholder for header_len
+    header.bytes(key.history_path);
     header.i32(year);
-    header.u128(roots_fp);
+    header.u128(key.roots_fp);
     header.bool(history_meta.0);
     header.u64(history_meta.1);
     header.u64(history_meta.2);
@@ -3503,7 +3466,7 @@ fn write_cache_file(
 
     let mut body_offset = 0u64;
     for (fm, blob) in files.iter().zip(encoded_blobs.iter()) {
-        header.str(&fm.path.to_string_lossy());
+        header.bytes(fm.path.as_os_str().as_encoded_bytes());
         header.u64(fm.size);
         header.u64(fm.mtime_ticks);
         header.u64(body_offset);
@@ -3515,21 +3478,13 @@ fn write_cache_file(
     let header_len = header.buf.len() as u32;
     header.buf[12..16].copy_from_slice(&header_len.to_le_bytes());
 
-    let tmp_path = cache_path.with_extension(format!("tmp.{}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
+    let _ = write_cache(cache_path, |f| {
         f.write_all(&header.buf)?;
         for blob in &encoded_blobs {
             f.write_all(blob)?;
         }
         f.flush()
-    })();
-
-    if write_res.is_ok() {
-        let _ = fs::rename(&tmp_path, cache_path);
-    } else {
-        let _ = fs::remove_file(&tmp_path);
-    }
+    });
 }
 
 struct CachedManifestEntry {
@@ -3540,8 +3495,8 @@ struct CachedManifestEntry {
 }
 
 fn stat_file_meta(path: &Path) -> (bool, u64, u64) {
-    match fs::metadata(path) {
-        Ok(md) if md.is_file() => (true, md.file_size(), md.last_write_time()),
+    match fixed_metadata(path) {
+        Ok(md) if md.is_file() => (true, md.len(), mtime_100ns(&md)),
         _ => (false, 0, 0),
     }
 }
@@ -3555,18 +3510,16 @@ fn collect_usage_and_projects(
 ) -> (MergedUsageSummary, u64) {
     let mut all_files = Vec::new();
     for root in roots {
-        if root.is_dir() {
-            all_files.extend(list_jsonl_files_fast(root));
-        }
+        all_files.extend(list_jsonl_files_fast(root));
     }
 
     let (hist_exists, hist_size, hist_mtime) = stat_file_meta(history_path);
 
     let Some(cdir) = cache_dir else {
-        let (projects_count, file_summaries) = rayon::join(
+        let (projects_count, (file_summaries, _)) = rayon::join(
             || {
                 if hist_exists {
-                    collect_projects_count(history_path, year)
+                    collect_projects_count(history_path, year).unwrap_or(0)
                 } else {
                     0
                 }
@@ -3577,18 +3530,26 @@ fn collect_usage_and_projects(
     };
 
     let cache_path = cdir.join(format!("cc-v1-{}.bin", year));
-    let roots_fp = roots_fingerprint(roots) ^ crate::rates::zone_key(year);
+    let key = CacheKey {
+        roots_fp: roots_fingerprint(roots) ^ crate::rates::zone_key(year),
+        history_path: history_path.as_os_str().as_encoded_bytes(),
+    };
 
-    if let Ok(mut f) = open_shared_read(&cache_path) {
+    if let Ok(mut f) = open_shared_seq(&cache_path) {
         let mut prefix = [0u8; 16];
         if f.read_exact(&mut prefix).is_ok() && &prefix[0..8] == CACHE_MAGIC {
             let ver = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
             let header_len = u32::from_le_bytes(prefix[12..16].try_into().unwrap()) as usize;
-            if ver == CACHE_VERSION && header_len >= 16 && header_len <= 64 * 1024 * 1024 {
+            if matches!(ver, CACHE_VERSION | CACHE_VERSION_WITHOUT_HISTORY_PATH)
+                && (16..=64 * 1024 * 1024).contains(&header_len)
+            {
                 let mut hbuf = vec![0u8; header_len];
                 hbuf[0..16].copy_from_slice(&prefix);
                 if f.read_exact(&mut hbuf[16..]).is_ok() {
                     let mut r = BinReader::new(&hbuf[16..]);
+                    // v3 has no history identity. Read its manifest unchanged,
+                    // but always recompute the project count before writing v4.
+                    let cached_path = if ver == CACHE_VERSION { r.bytes() } else { None };
                     if let (
                         Some(c_year),
                         Some(c_fp),
@@ -3606,17 +3567,21 @@ fn collect_usage_and_projects(
                         r.u64(),
                         r.u32(),
                     ) {
-                        if c_year == year && c_fp == roots_fp {
-                            let hist_matches = c_hexists == hist_exists
+                        if c_year == year && c_fp == key.roots_fp
+                            && (ver == CACHE_VERSION_WITHOUT_HISTORY_PATH || cached_path.is_some())
+                        {
+                            let hist_matches = cached_path == Some(key.history_path)
+                                && c_hexists == hist_exists
                                 && c_hsize == hist_size
                                 && c_hmtime == hist_mtime;
-                            let projects_count = if hist_matches {
-                                c_hproj
+                            let history = if hist_matches {
+                                Some(c_hproj)
                             } else if hist_exists {
                                 collect_projects_count(history_path, year)
                             } else {
-                                0
+                                Some(0)
                             };
+                            let projects_count = history.unwrap_or(0);
 
                             let c_count = c_count as usize;
                             let mut exact_all_match = c_count == all_files.len();
@@ -3639,7 +3604,7 @@ fn collect_usage_and_projects(
                                     let cur = &all_files[idx];
                                     if cur.size != sz
                                         || cur.mtime_ticks != mt
-                                        || cur.path.to_string_lossy().as_bytes() != p_bytes
+                                        || cur.path.as_os_str().as_encoded_bytes() != p_bytes
                                     {
                                         exact_all_match = false;
                                     }
@@ -3657,7 +3622,7 @@ fn collect_usage_and_projects(
 
                                 // Rebuild cached_map only when >=1 file or history changed
                                 r.pos = manifest_start_pos;
-                                let mut cached_map: FxHashMap<String, CachedManifestEntry> =
+                                let mut cached_map: FxHashMap<&[u8], CachedManifestEntry> =
                                     FxHashMap::with_capacity_and_hasher(c_count, Default::default());
                                 for _ in 0..c_count {
                                     let p_bytes = r.bytes().unwrap();
@@ -3667,17 +3632,15 @@ fn collect_usage_and_projects(
                                         r.u64().unwrap(),
                                         r.u32().unwrap(),
                                     );
-                                    if let Ok(ps) = std::str::from_utf8(p_bytes) {
-                                        cached_map.insert(
-                                            ps.to_string(),
-                                            CachedManifestEntry {
-                                                size: sz,
-                                                mtime_ticks: mt,
-                                                body_offset: boff,
-                                                body_len: blen,
-                                            },
-                                        );
-                                    }
+                                    cached_map.insert(
+                                        p_bytes,
+                                        CachedManifestEntry {
+                                            size: sz,
+                                            mtime_ticks: mt,
+                                            body_offset: boff,
+                                            body_len: blen,
+                                        },
+                                    );
                                 }
 
                                 let mut body = Vec::new();
@@ -3688,9 +3651,8 @@ fn collect_usage_and_projects(
                                     let mut dirty_metas = Vec::new();
 
                                     for (idx, fm) in all_files.iter().enumerate() {
-                                        let key = fm.path.to_string_lossy();
                                         let reused = cached_map
-                                            .get(key.as_ref())
+                                            .get(fm.path.as_os_str().as_encoded_bytes())
                                             .filter(|ce| {
                                                 ce.size == fm.size && ce.mtime_ticks == fm.mtime_ticks
                                             })
@@ -3707,7 +3669,7 @@ fn collect_usage_and_projects(
                                         }
                                     }
 
-                                    let scanned_dirty = scan_files_parallel(&dirty_metas, year);
+                                    let (scanned_dirty, complete) = scan_files_parallel(&dirty_metas, year);
                                     for (slot_i, fs_item) in
                                         dirty_indices.into_iter().zip(scanned_dirty.into_iter())
                                     {
@@ -3717,10 +3679,13 @@ fn collect_usage_and_projects(
                                     let resolved: Vec<FileSummary> =
                                         full_summaries.into_iter().map(|o| o.unwrap()).collect();
                                     let merged = reduce_file_summaries(year, &resolved, until);
+                                    if !complete || history.is_none() {
+                                        return (merged, projects_count);
+                                    }
                                     write_cache_file(
                                         &cache_path,
                                         year,
-                                        roots_fp,
+                                        &key,
                                         (hist_exists, hist_size, hist_mtime, projects_count),
                                         &all_files,
                                         &resolved,
@@ -3736,21 +3701,25 @@ fn collect_usage_and_projects(
         }
     }
 
-    let (projects_count, file_summaries) = rayon::join(
+    let (history, (file_summaries, complete)) = rayon::join(
         || {
             if hist_exists {
                 collect_projects_count(history_path, year)
             } else {
-                0
+                Some(0)
             }
         },
         || scan_files_parallel(&all_files, year),
     );
     let merged = reduce_file_summaries(year, &file_summaries, until);
+    let projects_count = history.unwrap_or(0);
+    if !complete || history.is_none() {
+        return (merged, projects_count);
+    }
     write_cache_file(
         &cache_path,
         year,
-        roots_fp,
+        &key,
         (hist_exists, hist_size, hist_mtime, projects_count),
         &all_files,
         &file_summaries,
@@ -3781,7 +3750,7 @@ fn rate_hints(year: i32, now: i64, paths: &ClaudePaths) -> std::collections::BTr
         .filter(|&(y, m, d)| y == year && (1..=12).contains(&m) && (1..=31).contains(&d))
         .map(|(y, m, d)| crate::dates::ymd_to_day_number(y, m, d))
         .collect();
-    if let Ok(history) = read_shared_to_vec(&paths.history_path) {
+    if let Ok(history) = read_shared_bytes(&paths.history_path) {
         for line in history.split(|&b| b == b'\n') {
             let Ok(record) = serde_json::from_slice::<HistoryLine>(line) else { continue };
             let Some(ts) = record.timestamp.as_ref().and_then(parse_history_timestamp_ms) else {
@@ -4517,6 +4486,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn split_scan_reports_truncation_and_recovers() {
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let path = temp.path().join("split.jsonl");
+        let mut data = vec![b'\n'; SPLIT_THRESHOLD_BYTES as usize + 128];
+        data.extend_from_slice(br#"{"type":"user","timestamp":"2026-06-01T12:00:00Z","sessionId":"one","uuid":"one","message":{"role":"user","content":"prompt"}}"#);
+        fs::write(&path, &data).unwrap();
+        let files = list_jsonl_files_fast(temp.path());
+        assert_eq!(files.len(), 1);
+        fs::write(&path, b"").unwrap();
+        assert!(!scan_files_parallel(&files, 2026).1);
+        fs::write(&path, &data).unwrap();
+        let (summaries, complete) = scan_files_parallel(&files, 2026);
+        assert!(complete);
+        assert_eq!(summaries[0].prompts.len(), 1);
+    }
+
+    #[test]
+    fn history_keeps_case_distinct() {
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let path = temp.path().join("history.jsonl");
+        assert_eq!(collect_projects_count(&path, 2026), None);
+        fs::write(&path, concat!(
+            "{\"timestamp\":1787169600000,\"project\":\"/src/Case\"}\n",
+            "{\"timestamp\":1787169600000,\"project\":\"/src/case\"}\n",
+        )).unwrap();
+        assert_eq!(collect_projects_count(&path, 2026), Some(2));
+    }
+
+    #[test]
+    fn switching_history_with_identical_stamps_keeps_project_count_current() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let cache = temp.path().join("cache");
+        let shared = temp.path().join("shared");
+        fs::create_dir_all(shared.join(CLAUDE_PROJECTS_DIR)).unwrap();
+        let source = |name: &str, second: &str| {
+            let base = temp.path().join(name);
+            fs::create_dir(&base).unwrap();
+            let mut file = fs::File::create(base.join(CLAUDE_HISTORY_FILENAME)).unwrap();
+            for project in ["a", second] {
+                writeln!(file, r#"{{"timestamp":1787169600000,"project":"{project}"}}"#).unwrap();
+            }
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_787_169_600))
+                .unwrap();
+            drop(file);
+            resolve_claude_paths_from_candidates(vec![shared.clone(), base])
+        };
+        let a = source("first", "a");
+        let b = source("second", "b");
+        assert_eq!(a.project_roots, b.project_roots);
+        assert_eq!(
+            stat_file_meta(&a.history_path),
+            stat_file_meta(&b.history_path)
+        );
+        let count = |paths: &ClaudePaths, cached: bool| {
+            collect_usage_and_projects(
+                2026,
+                &paths.project_roots,
+                &paths.history_path,
+                cached.then_some(cache.as_path()),
+                i64::MAX,
+            )
+            .1
+        };
+        assert_eq!(count(&a, true), 1);
+        let cache_path = cache.join("cc-v1-2026.bin");
+        let mut legacy = fs::read(&cache_path).unwrap();
+        assert_eq!(count(&b, false), 2);
+        assert_eq!(count(&b, true), 2);
+        assert_eq!(count(&b, true), 2);
+        assert_eq!(count(&a, true), 1);
+
+        // Emulate a v3 cache for source A by dropping the length-prefixed path.
+        let header_len = u32::from_le_bytes(legacy[12..16].try_into().unwrap());
+        let path_len = u32::from_le_bytes(legacy[16..20].try_into().unwrap());
+        legacy.drain(16..20 + path_len as usize);
+        legacy[8..12].copy_from_slice(&CACHE_VERSION_WITHOUT_HISTORY_PATH.to_le_bytes());
+        legacy[12..16].copy_from_slice(&(header_len - path_len - 4).to_le_bytes());
+        fs::write(&cache_path, legacy).unwrap();
+        assert_eq!(count(&b, true), 2);
+        let upgraded = fs::read(&cache_path).unwrap();
+        assert_eq!(upgraded[8..12], CACHE_VERSION.to_le_bytes());
+        assert_eq!(count(&b, true), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_base_link_is_resolved_once() {
+        let temp = crate::common::files::PrivateDir::new().unwrap();
+        let base = temp.path().join("base");
+        let alias = temp.path().join("configured");
+        fs::create_dir_all(base.join(CLAUDE_PROJECTS_DIR)).unwrap();
+        fs::write(base.join(CLAUDE_HISTORY_FILENAME), b"").unwrap();
+        std::os::unix::fs::symlink(&base, &alias).unwrap();
+        let paths = resolve_claude_paths_from_candidates(vec![alias, base.clone()]);
+        assert_eq!(paths.existing_bases, [base.clone()]);
+        assert_eq!(paths.project_roots, [base.join(CLAUDE_PROJECTS_DIR)]);
+        assert_eq!(paths.history_path, base.join(CLAUDE_HISTORY_FILENAME));
     }
 
     #[test]

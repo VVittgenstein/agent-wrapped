@@ -3,6 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) mod files;
+pub use files::user_home_dir;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CardKind {
@@ -68,15 +71,7 @@ impl CollectOptions {
         if let Some(ref dir) = self.cache_dir {
             return Some(dir.clone());
         }
-        if let Ok(env_dir) = std::env::var("WRAPPED_CACHE_DIR") {
-            let trimmed = env_dir.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
-        }
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|base| base.join("wrapped").join("cache"))
+        files::env_path("WRAPPED_CACHE_DIR").or_else(files::default_cache_dir)
     }
 }
 

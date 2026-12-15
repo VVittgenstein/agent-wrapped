@@ -1,5 +1,10 @@
+use crate::common::files::{
+    create_private_file, env_path, is_dir, mtime_100ns, mtime_unix_ms, normalize_workspace_path,
+    open_shared_read, path_key, read_at, read_dir, read_exact_at_offset, read_shared_bytes,
+    write_cache, PrivateDir,
+};
 use crate::common::{
-    format_number_full, CardKind, CollectOptions, InsightRow, ModelStat, UnifiedCardStats,
+    format_number_full, user_home_dir, CardKind, CollectOptions, InsightRow, ModelStat, UnifiedCardStats,
 };
 use crate::dates::{
     build_weekday_activity, calculate_streaks, format_date_key, format_date_long,
@@ -11,19 +16,13 @@ use rusqlite::{Connection, OpenFlags};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
 
-const FILE_SHARE_ALL: u32 = 0x0000_0007; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 const CACHE_FILE_NAME: &str = "antigravity-v1.bin";
-const CACHE_MAGIC: &[u8; 8] = b"AGYWCV03";
-
-static TEMP_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
+const CACHE_MAGIC: &[u8; 8] = b"AGYWCV04";
 
 const PROVIDER_PREFIXES: &[&str] = &[
     "google/",
@@ -84,9 +83,17 @@ struct FileStamp {
     mtime_100ns: u64,
 }
 
+// A UUID can occur on both surfaces. The transcript and DB are selected independently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ConvSources {
+    transcript: u8,
+    db: u8,
+}
+
 #[derive(Debug, Clone)]
 struct RawConvFiles {
     conversation_id: String,
+    sources: ConvSources,
     transcript_path: Option<PathBuf>,
     tf_stamp: FileStamp,
     db_path: Option<PathBuf>,
@@ -151,6 +158,7 @@ enum FreshConvData {
 
 #[derive(Debug, Clone)]
 struct CachedConvEntry {
+    sources: ConvSources,
     tf_stamp: FileStamp,
     db_stamp: FileStamp,
     wal_stamp: FileStamp,
@@ -212,30 +220,16 @@ pub fn get_antigravity_root_path(opts: &CollectOptions) -> PathBuf {
     if let Some(ref custom) = opts.custom_root {
         return custom.clone();
     }
-    if let Ok(v) = std::env::var("ANTIGRAVITY_WRAPPED_HOME") {
-        let t = v.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t);
-        }
-    }
-    if let Ok(v) = std::env::var("GEMINI_WRAPPED_HOME") {
-        let t = v.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t);
-        }
-    }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".gemini")
+    env_path("ANTIGRAVITY_WRAPPED_HOME")
+        .or_else(|| env_path("GEMINI_WRAPPED_HOME"))
+        .unwrap_or_else(|| user_home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".gemini"))
 }
 
 pub fn check_antigravity_data_exists(opts: &CollectOptions) -> bool {
     let root = get_antigravity_root_path(opts);
-    root.join("antigravity").is_dir()
-        || root.join("antigravity-cli").is_dir()
-        || root.join("tmp").is_dir()
+    is_dir(&root.join("antigravity"))
+        || is_dir(&root.join("antigravity-cli"))
+        || is_dir(&root.join("tmp"))
 }
 
 thread_local! {
@@ -255,46 +249,27 @@ fn with_shared_file_bytes<R, F: FnOnce(&[u8]) -> R>(
         let mut buf = cell.borrow_mut();
         buf.clear();
         if size_hint > 0 {
-            let need = size_hint + 64;
-            let cap = buf.capacity();
-            if cap < need {
-                buf.reserve(need - cap);
-            }
+            buf.reserve(size_hint.saturating_add(64));
         }
-        file.read_to_end(&mut buf)?;
+        if file.read_to_end(&mut buf)? < size_hint {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         Ok(f(&buf))
     })
-}
-
-#[inline]
-fn open_shared_read(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_ALL)
-        .open(path)
-}
-
-#[inline]
-fn read_shared_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut f = open_shared_read(path)?;
-    let cap = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    let mut buf = Vec::with_capacity(cap);
-    f.read_to_end(&mut buf)?;
-    Ok(buf)
 }
 
 #[inline]
 fn stamp_from_meta(meta: &fs::Metadata) -> FileStamp {
     FileStamp {
         exists: true,
-        size: meta.file_size(),
-        mtime_100ns: meta.last_write_time(),
+        size: meta.len(),
+        mtime_100ns: mtime_100ns(meta),
     }
 }
 
 #[inline]
 fn stamp_of_path(path: &Path) -> FileStamp {
-    match fs::metadata(path) {
+    match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => stamp_from_meta(&m),
         _ => FileStamp::default(),
     }
@@ -302,8 +277,8 @@ fn stamp_of_path(path: &Path) -> FileStamp {
 
 #[inline]
 fn dir_mtime_100ns(path: &Path) -> u64 {
-    match fs::metadata(path) {
-        Ok(m) if m.is_dir() => m.last_write_time(),
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => mtime_100ns(&m),
         _ => 0,
     }
 }
@@ -333,6 +308,23 @@ pub fn collect_antigravity_stats(
     collect_with_rates(year, opts, None)
 }
 
+// A transcript caches every year, including the first session in an earlier year.
+// Use the whole hourly table in dates.rs so switching report years keeps a warm cache.
+fn cache_zone_key(year: i32) -> u128 {
+    const YEARS: std::ops::Range<i32> = 2020..2032;
+    static ZONE: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let zone = *ZONE.get_or_init(|| {
+        YEARS.fold(0u128, |key, y| {
+            key.wrapping_mul(16_777_619) ^ crate::rates::zone_key(y)
+        })
+    });
+    if YEARS.contains(&year) {
+        zone
+    } else {
+        zone.wrapping_mul(16_777_619) ^ crate::rates::zone_key(year)
+    }
+}
+
 pub(crate) fn collect_with_rates(
     year: i32,
     opts: &CollectOptions,
@@ -341,19 +333,23 @@ pub(crate) fn collect_with_rates(
     let root = get_antigravity_root_path(opts);
     let now_ms = opts.effective_now_ms();
     let now_local_ymd = utc_ms_to_local_ymd(now_ms);
-    let cache_dir = opts.effective_cache_dir();
+    let cache_file = opts.effective_cache_dir().and_then(|dir| {
+        // Resolve relative roots and directory aliases once, before reusing any entries.
+        let absolute = fs::canonicalize(&root).ok()?;
+        // Offset-free transcript timestamps and the first-session cutoff use local time.
+        let zone = cache_zone_key(year);
+        let key = format!("{zone:032x}:{}", path_key(&absolute));
+        Some((dir.join(CACHE_FILE_NAME), key))
+    });
 
-    let mut cache = cache_dir
+    let mut cache = cache_file
         .as_ref()
-        .and_then(|dir| load_cache_file(&dir.join(CACHE_FILE_NAME)))
+        .and_then(|(path, key)| load_cache_file(path, key))
         .unwrap_or_default();
     let mut cache_dirty = false;
 
     let surfaces = [root.join("antigravity"), root.join("antigravity-cli")];
-    let surf_exists: [bool; 2] = [
-        fs::metadata(&surfaces[0]).map(|m| m.is_dir()).unwrap_or(false),
-        fs::metadata(&surfaces[1]).map(|m| m.is_dir()).unwrap_or(false),
-    ];
+    let surf_exists = [is_dir(&surfaces[0]), is_dir(&surfaces[1])];
 
     // Step 1: Fast parallel filesystem listing of brain/ and conversations/ (~2 ms total).
     // Note: We do NOT block conversation file parsing on `conversation_summaries.db`!
@@ -378,10 +374,12 @@ pub(crate) fn collect_with_rates(
     let mut raw_map: FxHashMap<String, RawConvFiles> =
         FxHashMap::with_capacity_and_hasher(1024, Default::default());
 
-    for (brain_entries, db_entries) in fs_lists {
+    for (surface, (brain_entries, db_entries)) in fs_lists.into_iter().enumerate() {
+        let surface = surface as u8;
         for (cid, tf_path_opt, tf_stamp) in brain_entries {
             if let Some(existing) = raw_map.get_mut(&cid) {
                 if let Some(tp) = tf_path_opt {
+                    existing.sources.transcript = surface;
                     existing.transcript_path = Some(tp);
                     existing.tf_stamp = tf_stamp;
                 }
@@ -391,6 +389,10 @@ pub(crate) fn collect_with_rates(
                     cid.clone(),
                     RawConvFiles {
                         conversation_id: cid,
+                        sources: ConvSources {
+                            transcript: surface,
+                            db: 0,
+                        },
                         transcript_path: tf_path_opt,
                         tf_stamp,
                         db_path: None,
@@ -404,6 +406,7 @@ pub(crate) fn collect_with_rates(
         for (cid, db_path, db_stamp, wal_stamp, has_journal) in db_entries {
             if let Some(existing) = raw_map.get_mut(&cid) {
                 if existing.db_path.is_none() {
+                    existing.sources.db = surface;
                     existing.db_path = Some(db_path);
                     existing.db_stamp = db_stamp;
                     existing.wal_stamp = wal_stamp;
@@ -415,6 +418,10 @@ pub(crate) fn collect_with_rates(
                     cid.clone(),
                     RawConvFiles {
                         conversation_id: cid,
+                        sources: ConvSources {
+                            transcript: 0,
+                            db: surface,
+                        },
                         transcript_path: None,
                         tf_stamp: FileStamp::default(),
                         db_path: Some(db_path),
@@ -448,9 +455,7 @@ pub(crate) fn collect_with_rates(
     enum ConvOutcome<'a> {
         Cached(&'a CachedConvEntry),
         Fresh {
-            tf_stamp: FileStamp,
-            db_stamp: FileStamp,
-            wal_stamp: FileStamp,
+            cacheable: bool,
             data: FreshConvData,
         },
     }
@@ -468,7 +473,7 @@ pub(crate) fn collect_with_rates(
                             if !surf_exists[i] {
                                 return None;
                             }
-                            let key = surfaces[i].to_string_lossy().into_owned();
+                            let key = path_key(&surfaces[i]).into_owned();
                             Some((
                                 key.clone(),
                                 load_or_read_summary_db(&surfaces[i], cache.summary_dbs.get(&key)),
@@ -488,16 +493,8 @@ pub(crate) fn collect_with_rates(
                             return (orig_idx, ConvOutcome::Cached(cached));
                         }
                     }
-                        let fresh_data = parse_conversation_fresh(conv, if opts.no_cache { Some(year) } else { None });
-                    (
-                        orig_idx,
-                        ConvOutcome::Fresh {
-                            tf_stamp: conv.tf_stamp,
-                            db_stamp: conv.db_stamp,
-                            wal_stamp: conv.wal_stamp,
-                            data: fresh_data,
-                        },
-                    )
+                    let (data, cacheable) = parse_conversation_fresh(conv, opts.no_cache.then_some(year));
+                    (orig_idx, ConvOutcome::Fresh { cacheable, data })
                 })
                 .collect::<Vec<_>>()
         },
@@ -553,8 +550,7 @@ pub(crate) fn collect_with_rates(
     let mut earliest_session_ms: Option<i64> = None;
     let mut event_seq = 0u32;
 
-    let mut fresh_to_insert: Vec<(String, FileStamp, FileStamp, FileStamp, FreshConvData)> =
-        Vec::new();
+    let mut fresh_to_insert = Vec::new();
     let mut db_only_prompt_updates: Vec<(String, u64)> = Vec::new();
 
     let mut record_ts = |ms_opt: Option<i64>| {
@@ -669,14 +665,11 @@ pub(crate) fn collect_with_rates(
                                     let cnt = match *step14_prompt_count {
                                         Some(c) => c,
                                         None => {
-                                            let c = conv
-                                                .db_path
-                                                .as_deref()
-                                                .map(count_sqlite_user_prompts)
-                                                .unwrap_or(0);
-                                            db_only_prompt_updates
-                                                .push((conv.conversation_id.clone(), c));
-                                            c
+                                            let count = conv.db_path.as_deref().and_then(count_sqlite_user_prompts);
+                                            if let Some(c) = count {
+                                                db_only_prompt_updates.push((conv.conversation_id.clone(), c));
+                                            }
+                                            count.unwrap_or(0)
                                         }
                                     };
                                     add_daily_msg(ms, cnt);
@@ -687,12 +680,7 @@ pub(crate) fn collect_with_rates(
                 }
                 CachedConvData::Empty => {}
             },
-            ConvOutcome::Fresh {
-                tf_stamp,
-                db_stamp,
-                wal_stamp,
-                mut data,
-            } => {
+            ConvOutcome::Fresh { cacheable, mut data } => {
                 match &mut data {
                     FreshConvData::Transcript {
                         earliest_ms,
@@ -771,13 +759,11 @@ pub(crate) fn collect_with_rates(
                                         event_seq = event_seq.wrapping_add(1);
                                     }
                                     if has_year_activity && !is_subagent {
-                                        let cnt = conv
+                                        *step14_prompt_count = conv
                                             .db_path
                                             .as_deref()
-                                            .map(count_sqlite_user_prompts)
-                                            .unwrap_or(0);
-                                        *step14_prompt_count = Some(cnt);
-                                        add_daily_msg(ms, cnt);
+                                            .and_then(count_sqlite_user_prompts);
+                                        add_daily_msg(ms, step14_prompt_count.unwrap_or(0));
                                     }
                                 }
                             }
@@ -785,13 +771,9 @@ pub(crate) fn collect_with_rates(
                     }
                     FreshConvData::Empty => {}
                 }
-                fresh_to_insert.push((
-                    conv.conversation_id.clone(),
-                    tf_stamp,
-                    db_stamp,
-                    wal_stamp,
-                    data,
-                ));
+                if cacheable && cache_file.is_some() {
+                    fresh_to_insert.push((conv, data));
+                }
             }
         }
 
@@ -832,7 +814,7 @@ pub(crate) fn collect_with_rates(
     );
 
     // Persist cache updates if enabled and anything changed.
-    if let Some(ref dir) = cache_dir {
+    if let Some((path, key)) = &cache_file {
         if !summary_cache_updates.is_empty()
             || !fresh_to_insert.is_empty()
             || !db_only_prompt_updates.is_empty()
@@ -843,7 +825,7 @@ pub(crate) fn collect_with_rates(
             for (k, v) in summary_cache_updates {
                 cache.summary_dbs.insert(k, v);
             }
-            for (cid, tf_stamp, db_stamp, wal_stamp, fdata) in fresh_to_insert {
+            for (conv, fdata) in fresh_to_insert {
                 let cdata = match fdata {
                     FreshConvData::Empty => CachedConvData::Empty,
                     FreshConvData::DbOnly {
@@ -882,11 +864,12 @@ pub(crate) fn collect_with_rates(
                     }
                 };
                 cache.conversations.insert(
-                    cid,
+                    conv.conversation_id.clone(),
                     CachedConvEntry {
-                        tf_stamp,
-                        db_stamp,
-                        wal_stamp,
+                        sources: conv.sources,
+                        tf_stamp: conv.tf_stamp,
+                        db_stamp: conv.db_stamp,
+                        wal_stamp: conv.wal_stamp,
                         data: cdata,
                     },
                 );
@@ -903,7 +886,7 @@ pub(crate) fn collect_with_rates(
                 }
             }
             cache.models = models.clone_interner();
-            let _ = save_cache_file(&dir.join(CACHE_FILE_NAME), &cache);
+            let _ = save_cache_file(path, key, &cache);
         }
     }
 
@@ -970,18 +953,20 @@ fn load_or_read_summary_db(
         }
     }
 
-    let (sm, pm) = read_summary_database(&sum_db_path);
+    let result = sum_db_stamp.exists.then(|| read_summary_database(&sum_db_path)).flatten();
+    let cacheable = !sum_db_stamp.exists || result.is_some();
+    let (sm, pm) = result.unwrap_or_default();
     let cache_entry = CachedSummaryDb {
         db_stamp: sum_db_stamp,
         wal_stamp: sum_wal_stamp,
         summaries: sm.values().cloned().collect(),
         parents: pm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
     };
-    (sm, pm, cache_entry, true)
+    (sm, pm, cache_entry, cacheable)
 }
 
 fn scan_brain_dir(brain_dir: &Path) -> Vec<(String, Option<PathBuf>, FileStamp)> {
-    let Ok(rd) = fs::read_dir(brain_dir) else {
+    let Ok(rd) = read_dir(brain_dir) else {
         return Vec::new();
     };
     let mut cids: Vec<String> = Vec::with_capacity(640);
@@ -1016,7 +1001,7 @@ fn scan_brain_dir(brain_dir: &Path) -> Vec<(String, Option<PathBuf>, FileStamp)>
 fn scan_conversations_dir(
     convs_dir: &Path,
 ) -> Vec<(String, PathBuf, FileStamp, FileStamp, bool)> {
-    let Ok(rd) = fs::read_dir(convs_dir) else {
+    let Ok(rd) = read_dir(convs_dir) else {
         return Vec::new();
     };
     let mut dbs: Vec<(String, PathBuf, FileStamp)> = Vec::with_capacity(640);
@@ -1024,21 +1009,25 @@ fn scan_conversations_dir(
     let mut journals: FxHashSet<String> = FxHashSet::default();
 
     for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some((cid, suffix)) = name.split_once('.') else { continue };
+        if !is_uuid_ascii(cid) || !matches!(suffix, "db" | "db-wal" | "db-journal") {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() {
             continue;
         }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if let Some(cid) = name.strip_suffix(".db") {
-            if is_uuid_ascii(cid) {
-                dbs.push((cid.to_string(), convs_dir.join(&name), stamp_from_meta(&meta)));
+        match suffix {
+            "db" => dbs.push((cid.to_owned(), entry.path(), stamp_from_meta(&meta))),
+            "db-wal" => {
+                wals.insert(cid.to_owned(), stamp_from_meta(&meta));
             }
-        } else if let Some(cid) = name.strip_suffix(".db-wal") {
-            wals.insert(cid.to_string(), stamp_from_meta(&meta));
-        } else if let Some(cid) = name.strip_suffix(".db-journal") {
-            journals.insert(cid.to_string());
+            _ => {
+                journals.insert(cid.to_owned());
+            }
         }
     }
 
@@ -1065,7 +1054,8 @@ fn compute_is_subagent(
 }
 
 fn is_conv_cache_valid(conv: &RawConvFiles, cached: &CachedConvEntry) -> bool {
-    if conv.tf_stamp != cached.tf_stamp
+    if conv.sources != cached.sources
+        || conv.tf_stamp != cached.tf_stamp
         || conv.db_stamp != cached.db_stamp
         || conv.wal_stamp != cached.wal_stamp
         || conv.has_journal
@@ -1091,10 +1081,21 @@ fn is_conv_cache_valid(conv: &RawConvFiles, cached: &CachedConvEntry) -> bool {
     true
 }
 
-fn parse_conversation_fresh(conv: &RawConvFiles, filter_year_only: Option<i32>) -> FreshConvData {
-    if let Some(ref tf_path) = conv.transcript_path {
-        let (records, used_chunks, chunks_dir_mtime_100ns) =
-            read_transcript_records(tf_path, conv.tf_stamp.size as usize);
+fn parse_conversation_fresh(conv: &RawConvFiles, filter_year_only: Option<i32>) -> (FreshConvData, bool) {
+    let mut cacheable = !conv.has_journal;
+    let read_turns = |path: &Path, cacheable: &mut bool| {
+        try_read_gen_metadata_turns(path, conv.wal_stamp.size == 0 && !conv.has_journal)
+            .unwrap_or_else(|| {
+                *cacheable = false;
+                Vec::new()
+            })
+    };
+    let data = if let Some(ref tf_path) = conv.transcript_path {
+        let Some((records, used_chunks, chunks_dir_mtime_100ns)) =
+            read_transcript_records(tf_path, conv.tf_stamp.size as usize, &mut cacheable)
+        else {
+            return (FreshConvData::Empty, false);
+        };
 
         // In --no-cache mode (`filter_year_only = Some(y)`), check if any PLANNER_RESPONSE actually needs gen_metadata!
         let need_gen_meta = match filter_year_only {
@@ -1120,7 +1121,7 @@ fn parse_conversation_fresh(conv: &RawConvFiles, filter_year_only: Option<i32>) 
         };
 
         let gen_turns = match (need_gen_meta, conv.db_path.as_ref()) {
-            (true, Some(p)) => read_gen_metadata_turns(p, conv.wal_stamp.size == 0 && !conv.has_journal),
+            (true, Some(p)) => read_turns(p, &mut cacheable),
             _ => Vec::new(),
         };
 
@@ -1260,7 +1261,7 @@ fn parse_conversation_fresh(conv: &RawConvFiles, filter_year_only: Option<i32>) 
             chunks_dir_mtime_100ns,
         }
     } else if let Some(ref p) = conv.db_path {
-        let gen_turns = read_gen_metadata_turns(p, conv.wal_stamp.size == 0 && !conv.has_journal);
+        let gen_turns = read_turns(p, &mut cacheable);
         if !gen_turns.is_empty() {
             FreshConvData::DbOnly {
                 gen_turns,
@@ -1271,7 +1272,8 @@ fn parse_conversation_fresh(conv: &RawConvFiles, filter_year_only: Option<i32>) 
         }
     } else {
         FreshConvData::Empty
-    }
+    };
+    (data, cacheable)
 }
 
 // ============================================================================
@@ -1279,9 +1281,17 @@ fn parse_conversation_fresh(conv: &RawConvFiles, filter_year_only: Option<i32>) 
 // ============================================================================
 
 pub fn read_gen_metadata_turns(db_path: &Path, allow_lockless_btree: bool) -> Vec<GenMetaTurn> {
+    let quiescent = allow_lockless_btree
+        && sqlite_file_stamp(&sidecar(db_path, "-wal")).is_ok_and(|s| s.size == 0)
+        && sqlite_file_stamp(&sidecar(db_path, "-journal")).is_ok_and(|s| !s.exists);
+    try_read_gen_metadata_turns(db_path, quiescent).unwrap_or_default()
+}
+
+// The directory scan already collected WAL and journal metadata for internal calls.
+fn try_read_gen_metadata_turns(db_path: &Path, allow_lockless_btree: bool) -> Option<Vec<GenMetaTurn>> {
     if allow_lockless_btree {
         if let Some(turns) = read_gen_metadata_btree_fast(db_path) {
-            return turns;
+            return Some(turns);
         }
     }
     read_gen_metadata_rusqlite(db_path)
@@ -1294,18 +1304,27 @@ fn read_gen_metadata_btree_fast(db_path: &Path) -> Option<Vec<GenMetaTurn>> {
         if head_buf.len() < 65_536 {
             head_buf.resize(65_536, 0);
         }
-        let head_read = file.seek_read(&mut head_buf[..65_536], 0).ok()?;
-        if head_read < 100 || &head_buf[0..16] != b"SQLite format 3\0" {
+        let mut head_read = read_at(&file, &mut head_buf[..65_536], 0).ok()?;
+        if head_read < 100 {
+            if !read_exact_at_offset(&file, &mut head_buf[head_read..100], head_read as u64) {
+                return None;
+            }
+            head_read = 100;
+        }
+        if &head_buf[0..16] != b"SQLite format 3\0" {
             return None;
         }
 
         let raw_ps = u16::from_be_bytes([head_buf[16], head_buf[17]]) as usize;
         let page_size = if raw_ps == 1 { 65_536 } else { raw_ps };
-        if !(512..=65_536).contains(&page_size)
-            || !page_size.is_power_of_two()
-            || head_read < page_size
-        {
+        if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
             return None;
+        }
+        if head_read < page_size {
+            if !read_exact_at_offset(&file, &mut head_buf[head_read..page_size], head_read as u64) {
+                return None;
+            }
+            head_read = page_size;
         }
         let reserved = head_buf[20] as usize;
         let usable_size = page_size.checked_sub(reserved)?;
@@ -1384,7 +1403,7 @@ fn find_schema_page(
     } else {
         owned_buf.resize(page_size, 0);
         let off = ((page_no as u64) - 1) * (page_size as u64);
-        if file.seek_read(&mut owned_buf, off).ok()? < usable_size {
+        if !read_exact_at_offset(file, &mut owned_buf[..usable_size], off) {
             return None;
         }
         &owned_buf
@@ -1534,7 +1553,7 @@ fn walk_gen_metadata_btree(
             pbuf.resize(page_size, 0);
         }
         let off = ((page_no as u64) - 1) * (page_size as u64);
-        if file.seek_read(&mut pbuf, off).ok()? < usable_size {
+        if !read_exact_at_offset(file, &mut pbuf[..usable_size], off) {
             page_pool.push(pbuf);
             return None;
         }
@@ -1730,7 +1749,7 @@ impl<'a> VirtualOverflowBlob<'a> {
             } else {
                 let mut link = [0u8; 4];
                 let file_off = ((prev_page as u64) - 1) * (self.page_size as u64);
-                if self.file.seek_read(&mut link, file_off).ok()? < 4 {
+                if !read_exact_at_offset(self.file, &mut link, file_off) {
                     return None;
                 }
                 u32::from_be_bytes(link)
@@ -1777,7 +1796,7 @@ impl<'a> VirtualOverflowBlob<'a> {
                 } else {
                     if self.loaded_ovfl_idx != Some(target_idx) {
                         let file_off = ((page_no as u64) - 1) * (self.page_size as u64);
-                        if self.file.seek_read(self.ovfl_buf, file_off).ok()? < self.usable_size {
+                        if !read_exact_at_offset(self.file, self.ovfl_buf, file_off) {
                             return None;
                         }
                         self.loaded_ovfl_idx = Some(target_idx);
@@ -2194,60 +2213,94 @@ fn skip_proto_wire(buf: &[u8], offset: usize, wire_type: u8) -> Option<usize> {
 }
 
 // ============================================================================
-// rusqlite readonly helper (with busy_timeout + SUBSTR overflow skip + temp fallback)
+// SQLite fallback. Keep WAL recovery and shared-memory files off the source tree.
 // ============================================================================
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn sqlite_file_stamp(path: &Path) -> io::Result<FileStamp> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(stamp_from_meta(&m)),
+        Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(FileStamp::default()),
+        Err(err) => Err(err),
+    }
+}
+
+fn copy_sqlite_snapshot(source: &Path, target: &Path) -> io::Result<()> {
+    // The -shm index is specific to the live database. SQLite rebuilds it on the copy.
+    let inputs = [
+        (source.to_owned(), target.to_owned()),
+        (sidecar(source, "-wal"), sidecar(target, "-wal")),
+        (sidecar(source, "-journal"), sidecar(target, "-journal")),
+    ];
+    let mut stamps = [FileStamp::default(); 3];
+    for ((src, _), stamp) in inputs.iter().zip(&mut stamps) {
+        *stamp = sqlite_file_stamp(src)?;
+    }
+    if !stamps[0].exists {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    for ((src, dst), stamp) in inputs.iter().zip(stamps) {
+        if stamp.exists {
+            let mut reader = open_shared_read(src)?.take(stamp.size);
+            let mut writer = create_private_file(dst)?;
+            if io::copy(&mut reader, &mut writer)? != stamp.size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+    for ((src, _), stamp) in inputs.iter().zip(stamps) {
+        if sqlite_file_stamp(src)? != stamp {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+    }
+    Ok(())
+}
 
 fn with_readonly_sqlite<T, F>(db_path: &Path, mut f: F) -> Option<T>
 where
     F: FnMut(&Connection) -> rusqlite::Result<T>,
 {
-    if !db_path.exists() {
+    // Even a read-only SQLite connection can create a WAL or a shared-memory index.
+    let mut header = [0u8; 20];
+    if !read_exact_at_offset(&open_shared_read(db_path).ok()?, &mut header, 0) {
         return None;
     }
-
-    if let Ok(conn) = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        let _ = conn.busy_timeout(Duration::from_millis(250));
-        if let Ok(val) = f(&conn) {
-            return Some(val);
-        }
-    }
-
-    let id = TEMP_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "antigravity-wrapped-db-{}-{}",
-        std::process::id(),
-        id
-    ));
-    if fs::create_dir_all(&tmp_dir).is_err() {
-        return None;
-    }
-
-    let target = tmp_dir.join("copy.db");
-    let res = (|| -> Option<T> {
-        let base_str = db_path.to_string_lossy();
-        let dst_base = target.to_string_lossy();
-        for suffix in ["", "-wal", "-shm"] {
-            let src = PathBuf::from(format!("{}{}", base_str, suffix));
-            if src.exists() {
-                let bytes = read_shared_bytes(&src).ok()?;
-                let dst = PathBuf::from(format!("{}{}", dst_base, suffix));
-                fs::write(&dst, &bytes).ok()?;
+    let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    if header[18..20] == [1, 1]
+        && !sqlite_file_stamp(&sidecar(db_path, "-journal")).ok()?.exists
+    {
+        if let Ok(conn) = Connection::open_with_flags(db_path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            let _ = conn.busy_timeout(Duration::from_millis(250));
+            if let Ok(val) = f(&conn) {
+                return Some(val);
             }
         }
-        let conn = Connection::open_with_flags(
-            &target,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        let _ = conn.busy_timeout(Duration::from_millis(250));
-        f(&conn).ok()
-    })();
+    }
 
-    let _ = fs::remove_dir_all(&tmp_dir);
-    res
+    for _ in 0..2 {
+        let temp = PrivateDir::new().ok()?;
+        let target = temp.path().join("copy.db");
+        match copy_sqlite_snapshot(db_path, &target) {
+            Ok(()) => {}
+            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::UnexpectedEof) => {
+                continue;
+            }
+            Err(_) => return None,
+        }
+        // Only the private copy may need write access for rollback-journal recovery.
+        let conn =
+            Connection::open_with_flags(&target, flags | OpenFlags::SQLITE_OPEN_READ_WRITE).ok()?;
+        conn.pragma_update(None, "query_only", true).ok()?;
+        return f(&conn).ok();
+    }
+    None
 }
 
 fn sqlite_has_table(conn: &Connection, table_name: &str) -> rusqlite::Result<bool> {
@@ -2257,7 +2310,7 @@ fn sqlite_has_table(conn: &Connection, table_name: &str) -> rusqlite::Result<boo
     Ok(rows.next()?.is_some())
 }
 
-fn read_gen_metadata_rusqlite(db_path: &Path) -> Vec<GenMetaTurn> {
+fn read_gen_metadata_rusqlite(db_path: &Path) -> Option<Vec<GenMetaTurn>> {
     with_readonly_sqlite(db_path, |conn| {
         if !sqlite_has_table(conn, "gen_metadata")? {
             return Ok(Vec::new());
@@ -2302,7 +2355,6 @@ fn read_gen_metadata_rusqlite(db_path: &Path) -> Vec<GenMetaTurn> {
         }
         Ok(turns)
     })
-    .unwrap_or_default()
 }
 
 fn decode_large_rusqlite_row(
@@ -2409,7 +2461,7 @@ fn decode_large_rusqlite_row(
     state.finish()
 }
 
-fn count_sqlite_user_prompts(db_path: &Path) -> u64 {
+fn count_sqlite_user_prompts(db_path: &Path) -> Option<u64> {
     with_readonly_sqlite(db_path, |conn| {
         if !sqlite_has_table(conn, "steps")? {
             return Ok(0);
@@ -2421,16 +2473,14 @@ fn count_sqlite_user_prompts(db_path: &Path) -> u64 {
         )?;
         Ok(cnt.max(0) as u64)
     })
-    .unwrap_or(0)
 }
 
 fn read_summary_database(
     db_path: &Path,
-) -> (FxHashMap<String, SummaryInfo>, FxHashMap<String, String>) {
-    let mut summaries = FxHashMap::default();
-    let mut parents = FxHashMap::default();
-
-    let _ = with_readonly_sqlite(db_path, |conn| {
+) -> Option<(FxHashMap<String, SummaryInfo>, FxHashMap<String, String>)> {
+    with_readonly_sqlite(db_path, |conn| {
+        let mut summaries = FxHashMap::default();
+        let mut parents = FxHashMap::default();
         if sqlite_has_table(conn, "conversation_summaries")? {
             let mut cols = FxHashSet::default();
             {
@@ -2531,10 +2581,8 @@ fn read_summary_database(
                 }
             }
         }
-        Ok(())
-    });
-
-    (summaries, parents)
+        Ok((summaries, parents))
+    })
 }
 
 // ============================================================================
@@ -2569,44 +2617,58 @@ struct TranscriptRecord {
     kind: TranscriptRecKind,
 }
 
-fn read_transcript_records(tf_path: &Path, size_hint: usize) -> (Vec<TranscriptRecord>, bool, u64) {
-    let Ok(main_records) = with_shared_file_bytes(tf_path, size_hint, parse_jsonl_transcript_bytes)
-    else {
-        return (Vec::new(), false, 0);
-    };
+fn read_transcript_records(
+    tf_path: &Path,
+    size_hint: usize,
+    cacheable: &mut bool,
+) -> Option<(Vec<TranscriptRecord>, bool, u64)> {
+    let main_records = with_shared_file_bytes(tf_path, size_hint, parse_jsonl_transcript_bytes).ok()?;
     if main_records.is_empty() {
-        return (main_records, false, 0);
+        return Some((main_records, false, 0));
     }
 
     let first_step = main_records[0].step_index.unwrap_or(0);
     if first_step <= 0 {
-        return (main_records, false, 0);
+        return Some((main_records, false, 0));
     }
 
     let Some(logs_dir) = tf_path.parent() else {
-        return (main_records, false, 0);
+        return Some((main_records, false, 0));
     };
     let chunks_dir = logs_dir.join("chunks").join("transcript");
     let chunks_mtime = dir_mtime_100ns(&chunks_dir);
+    if chunks_mtime == 0 {
+        return Some((main_records, true, 0));
+    }
     let Ok(rd) = fs::read_dir(&chunks_dir) else {
-        return (main_records, true, chunks_mtime);
+        *cacheable = false;
+        return Some((main_records, true, chunks_mtime));
     };
-
-    let mut chunk_names: Vec<String> = rd
-        .flatten()
-        .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".jsonl"))
-        .collect();
+    let mut chunk_names = Vec::new();
+    for entry in rd {
+        let Ok(entry) = entry else {
+            *cacheable = false;
+            continue;
+        };
+        let name = entry.file_name();
+        if name.as_encoded_bytes().ends_with(b".jsonl") {
+            match entry.file_type() {
+                Ok(ft) if ft.is_file() => chunk_names.push(name),
+                Err(_) => *cacheable = false,
+                _ => {}
+            }
+        }
+    }
     chunk_names.sort();
     if chunk_names.is_empty() {
-        return (main_records, true, chunks_mtime);
+        return Some((main_records, true, chunks_mtime));
     }
 
     let mut combined: Vec<u8> = Vec::new();
     for name in chunk_names {
-        if let Ok(b) = read_shared_bytes(&chunks_dir.join(name)) {
-            combined.extend_from_slice(&b);
+        match read_shared_bytes(&chunks_dir.join(name)) {
+            Ok(bytes) => combined.extend_from_slice(&bytes),
+            Err(_) => *cacheable = false,
         }
     }
     let chunk_records = parse_jsonl_transcript_bytes(&combined);
@@ -2616,10 +2678,10 @@ fn read_transcript_records(tf_path: &Path, size_hint: usize) -> (Vec<TranscriptR
         .collect();
 
     if prefix.is_empty() {
-        (main_records, true, chunks_mtime)
+        Some((main_records, true, chunks_mtime))
     } else {
         prefix.extend(main_records);
-        (prefix, true, chunks_mtime)
+        Some((prefix, true, chunks_mtime))
     }
 }
 
@@ -3103,7 +3165,7 @@ fn parse_json_u64_clamped_or_skip(buf: &[u8], p: usize) -> Option<(u64, usize)> 
 
 fn load_config_project_map(projects_dir: &Path) -> FxHashMap<String, Vec<String>> {
     let mut map = FxHashMap::default();
-    let Ok(rd) = fs::read_dir(projects_dir) else {
+    let Ok(rd) = read_dir(projects_dir) else {
         return map;
     };
     for entry in rd.flatten() {
@@ -3175,32 +3237,40 @@ pub fn normalize_workspace_uri(uri_or_path: &str) -> Option<String> {
         return None;
     }
 
-    let path_text = if let Some(after_scheme) = trimmed.strip_prefix("file://") {
-        let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
-        let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-        let pathname = if let Some(slash_idx) = without_query.find('/') {
-            &without_query[slash_idx..]
-        } else {
-            ""
-        };
-        let mut decoded = percent_decode_utf8(pathname)?;
-        let db = decoded.as_bytes();
-        if db.len() >= 3
-            && db[0] == b'/'
-            && db[1].is_ascii_alphabetic()
-            && db[2] == b':'
-            && (db.len() == 3 || db[3] == b'/')
-        {
-            decoded.remove(0);
-        }
-        decoded
+    if trimmed.contains('\0') {
+        return None;
+    }
+    if !trimmed.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return normalize_workspace_path(trimmed);
+    }
+    let uri = trimmed[5..].split(['?', '#']).next()?;
+    let (host, path) = if let Some(rest) = uri.strip_prefix("//") {
+        rest.split_at(rest.find('/')?)
     } else {
-        trimmed.to_string()
+        ("", uri)
     };
-
-    let resolved = win32_full_path_name(&path_text)?;
-    let stripped = resolved.trim_end_matches(|c| c == '\\' || c == '/');
-    Some(stripped.to_lowercase())
+    let decoded = percent_decode_utf8(path)?;
+    if !decoded.starts_with('/') || decoded.contains('\0') {
+        return None;
+    }
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        #[cfg(unix)]
+        return None;
+        #[cfg(windows)]
+        return normalize_workspace_path(&format!("//{host}{decoded}"));
+    }
+    #[cfg(windows)]
+    {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes.len() == 3 || bytes[3] == b'/')
+        {
+            return normalize_workspace_path(&decoded[1..]);
+        }
+    }
+    normalize_workspace_path(&decoded)
 }
 
 fn percent_decode_utf8(input: &str) -> Option<String> {
@@ -3224,39 +3294,6 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn win32_full_path_name(path_text: &str) -> Option<String> {
-    let mut wide: Vec<u16> = path_text.encode_utf16().collect();
-    wide.push(0);
-    let mut buf = [0u16; 520];
-    let len = unsafe {
-        GetFullPathNameW(
-            wide.as_ptr(),
-            buf.len() as u32,
-            buf.as_mut_ptr(),
-            std::ptr::null_mut(),
-        )
-    } as usize;
-    if len == 0 {
-        return None;
-    }
-    if len >= buf.len() {
-        let mut heap_buf = vec![0u16; len + 2];
-        let len2 = unsafe {
-            GetFullPathNameW(
-                wide.as_ptr(),
-                heap_buf.len() as u32,
-                heap_buf.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        } as usize;
-        if len2 == 0 || len2 >= heap_buf.len() {
-            return None;
-        }
-        return String::from_utf16(&heap_buf[..len2]).ok();
-    }
-    String::from_utf16(&buf[..len]).ok()
-}
-
 fn resolve_fallback_conversation_ms(
     summary: Option<&SummaryInfo>,
     db_stamp: FileStamp,
@@ -3272,11 +3309,11 @@ fn resolve_fallback_conversation_ms(
             }
         }
     }
-    if db_stamp.exists && db_stamp.mtime_100ns > 116_444_736_000_000_000 {
-        let unix_100ns = db_stamp.mtime_100ns - 116_444_736_000_000_000;
-        return Some((unix_100ns / 10_000) as i64);
+    if db_stamp.exists {
+        mtime_unix_ms(db_stamp.mtime_100ns)
+    } else {
+        None
     }
-    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3295,7 +3332,7 @@ fn collect_gemini_cli_sessions<F>(
 ) where
     F: FnMut(Option<i64>),
 {
-    let Ok(hash_dirs) = fs::read_dir(tmp_dir) else {
+    let Ok(hash_dirs) = read_dir(tmp_dir) else {
         return;
     };
     let mut seen_sessions = FxHashSet::default();
@@ -3308,7 +3345,7 @@ fn collect_gemini_cli_sessions<F>(
             continue;
         };
         let chats_dir = tmp_dir.join(&hd_name).join("chats");
-        let Ok(chat_files) = fs::read_dir(&chats_dir) else {
+        let Ok(chat_files) = read_dir(&chats_dir) else {
             continue;
         };
 
@@ -4117,12 +4154,15 @@ impl<'a> BinReader<'a> {
     }
 }
 
-fn load_cache_file(path: &Path) -> Option<AntigravityCacheFile> {
+fn load_cache_file(path: &Path, key: &str) -> Option<AntigravityCacheFile> {
     let raw = read_shared_bytes(path).ok()?;
     if raw.len() < 8 || &raw[..8] != CACHE_MAGIC {
         return None;
     }
     let mut r = BinReader::new(&raw[8..]);
+    if r.str()? != key {
+        return None;
+    }
 
     let m_len = r.u32()? as usize;
     let mut models = ModelInterner {
@@ -4183,6 +4223,10 @@ fn load_cache_file(path: &Path) -> Option<AntigravityCacheFile> {
     let mut conversations = FxHashMap::with_capacity_and_hasher(conv_count, Default::default());
     for _ in 0..conv_count {
         let cid = r.str()?;
+        let sources = ConvSources {
+            transcript: r.u8()?,
+            db: r.u8()?,
+        };
         let tf_stamp = r.stamp()?;
         let db_stamp = r.stamp()?;
         let wal_stamp = r.stamp()?;
@@ -4260,6 +4304,7 @@ fn load_cache_file(path: &Path) -> Option<AntigravityCacheFile> {
         conversations.insert(
             cid,
             CachedConvEntry {
+                sources,
                 tf_stamp,
                 db_stamp,
                 wal_stamp,
@@ -4275,13 +4320,10 @@ fn load_cache_file(path: &Path) -> Option<AntigravityCacheFile> {
     })
 }
 
-fn save_cache_file(path: &Path, cache: &AntigravityCacheFile) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
+fn save_cache_file(path: &Path, key: &str, cache: &AntigravityCacheFile) -> std::io::Result<()> {
     let mut w = BinWriter::with_capacity(1_572_864);
     w.buf.extend_from_slice(CACHE_MAGIC);
+    w.str(key);
 
     w.u32(cache.models.names.len() as u32);
     for name in &cache.models.names {
@@ -4315,6 +4357,8 @@ fn save_cache_file(path: &Path, cache: &AntigravityCacheFile) -> std::io::Result
     w.u32(cache.conversations.len() as u32);
     for (cid, entry) in &cache.conversations {
         w.str(cid);
+        w.u8(entry.sources.transcript);
+        w.u8(entry.sources.db);
         w.stamp(entry.tf_stamp);
         w.stamp(entry.db_stamp);
         w.stamp(entry.wal_stamp);
@@ -4380,18 +4424,7 @@ fn save_cache_file(path: &Path, cache: &AntigravityCacheFile) -> std::io::Result
         }
     }
 
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(&w.buf)?;
-        f.flush()?;
-    }
-    let _ = fs::rename(&tmp, path).or_else(|_| {
-        let _ = fs::copy(&tmp, path)?;
-        let _ = fs::remove_file(&tmp);
-        Ok::<(), std::io::Error>(())
-    });
-    Ok(())
+    write_cache(path, |f| f.write_all(&w.buf))
 }
 
 #[cfg(test)]
@@ -4460,6 +4493,7 @@ mod tests {
         assert!((r_dec.input_per_m - 4.0).abs() < 1e-9);
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_workspace_uri_normalization() {
         let a = normalize_workspace_uri("file:///c%3A/Sys%20M").unwrap();
@@ -4469,9 +4503,216 @@ mod tests {
     }
 
     #[test]
+    fn workspace_uri_rejects_malformed_input() {
+        for invalid in ["outside-of-project", "file://", "file:///x%zz", "file:///x%00y", "file:///%ff"] {
+            assert_eq!(normalize_workspace_uri(invalid), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_workspace_paths_are_case_sensitive() {
+        let uri = "file://localhost/Work/./discard/../A%20B/%23%3F/?q=1#fragment";
+        assert_eq!(normalize_workspace_uri(uri).as_deref(), Some("/Work/A B/#?"));
+        assert_eq!(normalize_workspace_uri("file:///").as_deref(), Some("/"));
+        assert_eq!(normalize_workspace_uri("file:///c%3A/Repo/").as_deref(), Some("/c:/Repo"));
+        assert_eq!(normalize_workspace_uri("/a\\b").as_deref(), Some("/a\\b"));
+        assert_ne!(normalize_workspace_uri("/Dir"), normalize_workspace_uri("/dir"));
+        assert_eq!(normalize_workspace_uri("file://remote/path"), None);
+    }
+
+    fn write_transcript(root: &Path, surface: &str, input: u64, timestamp: &str) -> FileStamp {
+        let logs = root.join(surface).join(
+            "brain/11111111-2222-4333-8444-555555555555/.system_generated/logs",
+        );
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            r#"{{"step_index":0,"type":"PLANNER_RESPONSE","created_at":"{timestamp}","model":"gemini-4-carbon","input_tokens":{input},"output_tokens":10}}"#
+        )
+        .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+            .unwrap();
+        drop(file);
+        stamp_of_path(&path)
+    }
+
+    #[test]
+    fn cache_distinguishes_roots_and_surfaces_with_identical_stamps() {
+        let temp = PrivateDir::new().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let timestamp = "2026-06-01T12:00:00Z";
+        let stamp = write_transcript(&a, "antigravity", 100, timestamp);
+        assert_eq!(stamp, write_transcript(&b, "antigravity", 900, timestamp));
+        let cache = temp.path().join("cache");
+        let check = |root: &Path, expected| {
+            let mut opts = CollectOptions {
+                custom_root: Some(root.to_owned()),
+                cache_dir: Some(cache.clone()),
+                no_cache: true,
+                reference_now_ms: parse_iso_timestamp_ms(b"2026-12-01T00:00:00Z"),
+            };
+            let full = collect_antigravity_stats(2026, &opts).unwrap();
+            assert_eq!(full.total_tokens, expected);
+            opts.no_cache = false;
+            let cached = collect_antigravity_stats(2026, &opts).unwrap();
+            assert_eq!(cached.total_tokens, full.total_tokens);
+            assert_eq!(cached, full);
+            assert!(cache.join(CACHE_FILE_NAME).is_file());
+            assert_eq!(collect_antigravity_stats(2026, &opts).unwrap(), full);
+        };
+        check(&a, 110);
+        check(&b, 910);
+        check(&a, 110);
+        // Both surfaces can contain the same UUID. The CLI transcript takes precedence.
+        assert_eq!(stamp, write_transcript(&a, "antigravity-cli", 500, timestamp));
+        check(&a, 510);
+    }
+
+    #[test]
+    fn cache_requires_matching_version_and_scope() {
+        let temp = PrivateDir::new().unwrap();
+        let path = temp.path().join(CACHE_FILE_NAME);
+        save_cache_file(&path, "zone-a:root", &AntigravityCacheFile::default()).unwrap();
+        assert!(load_cache_file(&path, "zone-a:root").is_some());
+        assert!(load_cache_file(&path, "zone-b:root").is_none());
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[..8].copy_from_slice(b"AGYWCV03");
+        fs::write(&path, bytes).unwrap();
+        assert!(load_cache_file(&path, "zone-a:root").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_reparses_local_timestamps_after_zone_change() {
+        const CHILD: &str = "WRAPPED_TEST_ANTIGRAVITY_ZONE";
+        let Ok(timestamp) = std::env::var(CHILD) else {
+            // Each child gets its own libc and hourly time zone state.
+            for (timestamp, zones) in [
+                ("2026-01-01T00:30:00", ["America/New_York", "America/Los_Angeles"]),
+                // These zones agree in 2026 but differed in summer 2021.
+                ("2021-06-01T12:30:00", ["America/Phoenix", "America/Mazatlan"]),
+            ] {
+                let temp = PrivateDir::new().unwrap();
+                write_transcript(temp.path(), "antigravity", 100, timestamp);
+                for zone in zones {
+                    let status = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "antigravity::tests::cache_reparses_local_timestamps_after_zone_change",
+                        ])
+                        .current_dir(temp.path())
+                        .env(CHILD, timestamp)
+                        .env("TZ", zone)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "{zone}");
+                    assert!(temp.path().join("cache").join(CACHE_FILE_NAME).is_file());
+                }
+            }
+            return;
+        };
+        let mut opts = CollectOptions {
+            custom_root: Some(PathBuf::from(".")),
+            cache_dir: Some(PathBuf::from("cache")),
+            no_cache: true,
+            reference_now_ms: parse_iso_timestamp_ms(b"2026-12-01T00:00:00Z"),
+        };
+        let full = collect_antigravity_stats(2026, &opts).unwrap();
+        assert_eq!(full.first_session_ms, parse_iso_timestamp_ms(timestamp.as_bytes()).unwrap());
+        opts.no_cache = false;
+        assert_eq!(collect_antigravity_stats(2026, &opts).unwrap(), full);
+    }
+
+    #[test]
+    fn undated_db_uses_file_mtime_for_cold_and_warm_years() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let temp = PrivateDir::new().unwrap();
+        let dir = temp.path().join("antigravity/conversations");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("11111111-2222-4333-8444-555555555555.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+                          CREATE TABLE steps(step_type INTEGER);
+                          INSERT INTO steps VALUES(14);").unwrap();
+        let mut usage = encode_varint_field(2, 200);
+        usage.extend(encode_varint_field(3, 50));
+        let mut message = encode_len_field(4, &usage);
+        message.extend(encode_len_field(19, b"gemini-4-carbon"));
+        db.execute("INSERT INTO gen_metadata VALUES(1, ?1)", [encode_len_field(1, &message)]).unwrap();
+        drop(db);
+        let options = CollectOptions {
+            custom_root: Some(temp.path().to_owned()),
+            cache_dir: Some(temp.path().join("cache")),
+            no_cache: false,
+            reference_now_ms: parse_iso_timestamp_ms(b"2026-12-20T12:00:00Z"),
+        };
+        for year in [2025, 2026] {
+            let stamp = parse_iso_timestamp_ms(format!("{year}-06-01T12:00:00Z").as_bytes()).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_millis(stamp as u64)).unwrap();
+            drop(file);
+            let cold = collect_antigravity_stats(year, &options).unwrap();
+            assert_eq!(cold.total_sessions, 1);
+            assert_eq!(cold.total_messages, 1);
+            assert_eq!(cold.first_session_ms, stamp);
+            assert_eq!(cold, collect_antigravity_stats(year, &options).unwrap());
+        }
+        assert_eq!(collect_antigravity_stats(2025, &options).unwrap().total_sessions, 0);
+    }
+
+    #[test]
+    fn active_wal_snapshot_is_private_and_reads_only_commits() {
+        let temp = PrivateDir::new().unwrap();
+        let path = temp.path().join("live.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL;
+                          PRAGMA wal_autocheckpoint=0;
+                          CREATE TABLE steps(step_type INTEGER);
+                          INSERT INTO steps VALUES(14);
+                          BEGIN IMMEDIATE;
+                          INSERT INTO steps VALUES(14);").unwrap();
+        let wal = sidecar(&path, "-wal");
+        assert!(stamp_of_path(&wal).size > 0);
+        let before = read_shared_bytes(&wal).unwrap();
+        let copied = with_readonly_sqlite(&path, |conn| {
+            let count: i64 = conn.query_row("SELECT count(*) FROM steps", [], |row| row.get(0))?;
+            assert_eq!(count, 1);
+            let copy = PathBuf::from(conn.path().unwrap());
+            assert_ne!(copy, path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(fs::metadata(copy.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+                for file in [&copy, &sidecar(&copy, "-wal")] {
+                    assert_eq!(fs::metadata(file).unwrap().mode() & 0o777, 0o600);
+                }
+            }
+            Ok(copy)
+        }).unwrap();
+        assert!(!copied.parent().unwrap().exists());
+        assert_eq!(read_shared_bytes(&wal).unwrap(), before);
+        db.execute_batch("COMMIT").unwrap();
+        assert_eq!(count_sqlite_user_prompts(&path), Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_rejects_linked_wal() {
+        let temp = PrivateDir::new().unwrap();
+        let db = temp.path().join("source.db");
+        fs::write(&db, b"synthetic").unwrap();
+        std::os::unix::fs::symlink(&db, sidecar(&db, "-wal")).unwrap();
+        assert!(copy_sqlite_snapshot(&db, &temp.path().join("copy.db")).is_err());
+    }
+
+    #[test]
     fn test_btree_overflow_reader_and_fixture_collection() {
-        let tmp = std::env::temp_dir().join(format!("agy-native-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
+        let temp = PrivateDir::new().unwrap();
+        let tmp = temp.path();
         let agy_dir = tmp.join("antigravity");
         let cli_dir = tmp.join("antigravity-cli");
         fs::create_dir_all(agy_dir.join("conversations")).unwrap();
@@ -4574,7 +4815,7 @@ mod tests {
         drop(conv_db);
 
         let fast_turns = read_gen_metadata_btree_fast(&conv_db_path).unwrap();
-        let sql_turns = read_gen_metadata_rusqlite(&conv_db_path);
+        let sql_turns = read_gen_metadata_rusqlite(&conv_db_path).unwrap();
         assert_eq!(fast_turns, sql_turns);
         assert_eq!(fast_turns.len(), 3);
 
@@ -4616,7 +4857,7 @@ mod tests {
 
         let cache_dir = tmp.join("cache");
         let opts_cold = CollectOptions {
-            custom_root: Some(tmp.clone()),
+            custom_root: Some(tmp.to_owned()),
             cache_dir: Some(cache_dir.clone()),
             no_cache: true,
             reference_now_ms: parse_iso_timestamp_ms(b"2026-12-06T12:00:00Z"),
@@ -4641,15 +4882,12 @@ mod tests {
         let s_w2 = collect_antigravity_stats(2026, &opts_warm).unwrap();
         assert_eq!(s_cold, s_w1);
         assert_eq!(s_cold, s_w2);
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn test_check_antigravity_data_exists_subdirs() {
-        let tmp = std::env::temp_dir().join(format!("agy-exists-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+        let temp = PrivateDir::new().unwrap();
+        let tmp = temp.path().to_owned();
 
         let opts = CollectOptions {
             custom_root: Some(tmp.clone()),
@@ -4662,7 +4900,5 @@ mod tests {
 
         fs::create_dir_all(tmp.join("tmp")).unwrap();
         assert!(check_antigravity_data_exists(&opts));
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 }

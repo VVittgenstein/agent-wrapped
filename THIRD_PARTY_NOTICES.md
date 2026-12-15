@@ -43,7 +43,7 @@ SOFTWARE.
 
 ## 2. Embedded Font Software (IBM Plex Mono)
 
-The compiled binary embeds unmodified `IBM Plex Mono` Version 2.3 font files (`IBMPlexMono-Regular.ttf`, `IBMPlexMono-Medium.ttf`, and `IBMPlexMono-Bold.ttf`) for local PNG card typography rendering. `IBM Plex Mono` is governed exclusively by the SIL Open Font License, Version 1.1:
+The native executables embed the `IBM Plex Mono` font files (`IBMPlexMono-Regular.ttf`, `IBMPlexMono-Medium.ttf`, and `IBMPlexMono-Bold.ttf`) for local PNG card rendering. `IBM Plex Mono` is governed exclusively by the SIL Open Font License, Version 1.1.
 
 ```text
 Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex"
@@ -143,9 +143,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ---
 
-## 3. Statically Linked Rust and C Libraries
+## 3. Rust Crates and Bundled C Libraries
 
-The prebuilt Windows x64 executable (`vendor/agent-wrapped.exe`) statically links open-source Rust crates and bundled C libraries verified from `Cargo.lock`.
+These notices cover the original Windows x64 executable and the applicable components of native builds for Windows, Linux, and macOS. The cross-platform npm launcher uses Node.js built-in modules. Each native package contains the executable for one target.
 
 ### 3.1 `tiny-skia` (0.11.4) and `tiny-skia-path` (0.11.4) - BSD-3-Clause
 
@@ -217,7 +217,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Zstandard C Library (`libzstd`, BSD-3-Clause)
+#### Zstandard C Library and Generated Bindings (`libzstd`, BSD-3-Clause)
 
 ```text
 BSD License
@@ -367,14 +367,17 @@ freely, subject to the following restrictions:
 
 ### 3.6 Additional Permissive Rust Crates (MIT / Apache-2.0 / Unlicense)
 
-The following crates resolved in `Cargo.lock` are statically linked under permissive open-source licenses (`MIT`, `Apache-2.0`, or `Unlicense`):
+The following versions are recorded in `Cargo.lock`. Some dependencies are platform-specific or used only at build time.
 
 | Crate | Version | License |
 |---|---|---|
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` |
-| `clap` (`clap_builder`, `clap_derive`, `clap_lex`) | `4.6.10` | `MIT OR Apache-2.0` |
+| `clap`, `clap_builder` | `4.6.10` | `MIT OR Apache-2.0` |
+| `clap_derive` | `4.6.9` | `MIT OR Apache-2.0` |
+| `clap_lex` | `1.1.2` | `MIT OR Apache-2.0` |
 | `fdeflate` | `0.3.7` | `MIT OR Apache-2.0` |
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` |
+| `libc` (Unix bindings) | `0.2.191` | `MIT OR Apache-2.0` |
 | `memchr` | `2.8.4` | `Unlicense OR MIT` |
 | `png` | `0.17.16` | `MIT OR Apache-2.0` |
 | `rayon` (`rayon-core`) | `1.12.0` (`1.13.0`) | `MIT OR Apache-2.0` |
@@ -383,7 +386,13 @@ The following crates resolved in `Cargo.lock` are statically linked under permis
 | `serde_json` | `1.0.156` | `MIT OR Apache-2.0` |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` |
 | `ttf-parser` | `0.25.1` | `MIT OR Apache-2.0` |
-| `windows-sys` (`windows-targets`, `windows-link`) | `0.59.0` / `0.101.0` | `MIT OR Apache-2.0` |
+| `windows-sys` | `0.59.0`, `0.101.0` | `MIT OR Apache-2.0` |
+| `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` |
+| `windows-link` | `0.101.0` | `MIT OR Apache-2.0` |
+
+On Linux and macOS, the `libc` crate provides Rust bindings to the host system's C library. The npm packages do not bundle glibc.
+
+`libc` (Copyright (c) The Rust Project Developers) uses the same MIT permission notice and disclaimer reproduced in section 3.4.
 
 ---
 

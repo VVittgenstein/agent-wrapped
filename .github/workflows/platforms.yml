@@ -1,0 +1,92 @@
+name: Native platform tests
+
+on:
+  push:
+    branches:
+      - ci/platform-checks
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            platform: win32-x64
+          - runner: ubuntu-24.04
+            platform: linux-x64-gnu
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64-gnu
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin-x64
+    env:
+      TZ: UTC
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Check native host and isolate the build
+        run: python tests/ci_native.py prepare ${{ matrix.platform }}
+      - name: Rust tests (UTC)
+        run: cargo test --locked
+      - name: Rust tests (America/New_York)
+        if: runner.os != 'Windows'
+        env:
+          TZ: America/New_York
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Check release architecture, paths and Linux glibc requirements
+        run: python tests/ci_native.py inspect ${{ matrix.platform }}
+      - name: Install local npm packages offline and run native npx
+        env:
+          AGENT_WRAPPED_TEST_BINARY: ${{ env.CI_BINARY }}
+        run: node --test tests/npm.test.mjs
+
+      # cross_platform.py fixes TZ to UTC0. The Unix Rust suite covers both zones.
+      - name: Synthetic acceptance and timings (UTC)
+        shell: bash
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            args+=(--baseline vendor/agent-wrapped.exe)
+            echo 'Windows desktop Win+V requires separate local validation.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          python tests/cross_platform.py --binary "$CI_BINARY" --iterations 5 \
+            --output "$CI_ROOT/utc.json" "${args[@]}"
+
+      - name: Stage only the release executable and checked JSON reports
+        run: python tests/ci_native.py stage ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: native-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/agent-wrapped/artifacts/agent-wrapped.tar.gz
+            ${{ runner.temp }}/agent-wrapped/artifacts/runtime.json
+            ${{ runner.temp }}/agent-wrapped/artifacts/utc.json
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0

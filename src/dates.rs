@@ -1,7 +1,9 @@
 use crate::common::{MostActiveDay, WeekdayActivity};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::SYSTEMTIME;
+#[cfg(windows)]
 use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
 pub const WEEKDAY_NAMES_FULL: [&str; 7] = [
@@ -122,10 +124,12 @@ fn parse_digits_u32(bytes: &[u8]) -> Option<u32> {
     Some(acc)
 }
 
-/// Fast O(1) hourly UTC->local offset cache (in minutes) for 2020-01-01..2032-01-01
-/// backed by Win32 `SystemTimeToTzSpecificLocalTime`, matching JS `new Date(ms)` across DST.
+const UNCACHED: i16 = i16::MIN;
+
+/// Hourly UTC-to-local offsets for 2020-01-01..2032-01-01.
+/// Hours containing a sub-hour transition need an exact system lookup.
 struct HourlyTzTable {
-    start_hour: i64,
+    start_ms: i64,
     offsets_min: Vec<i16>,
 }
 
@@ -139,98 +143,132 @@ fn get_tz_table() -> &'static HourlyTzTable {
         let total_hours = ((end_day - start_day) * 24) as usize;
         let mut offsets_min = vec![0i16; total_hours];
 
-        let off_at = |h_idx: usize| -> i16 {
-            let utc_hour = start_hour + h_idx as i64;
-            let day_num = utc_hour.div_euclid(24);
-            let hour_of_day = utc_hour.rem_euclid(24) as u16;
-            let (y, m, d) = day_number_to_ymd(day_num);
-            win32_offset_minutes_at(y, m, d, hour_of_day, 30)
+        let hour_start = |idx: usize| (start_hour + idx as i64) * 3600;
+        let off_at = |idx: usize| {
+            let seconds = system_offset_seconds(hour_start(idx));
+            if seconds % 60 == 0 {
+                (seconds / 60) as i16
+            } else {
+                UNCACHED
+            }
         };
 
-        // Step in 168-hour (7-day) blocks; DST transitions never occur twice within 7 days.
+        // Probe weekly, then locate the first hour starting with the new offset.
         const STEP: usize = 168;
-        let mut blk_start = 0usize;
+        let mut start = 0usize;
         let mut prev_off = off_at(0);
 
-        while blk_start < total_hours {
-            let blk_end = (blk_start + STEP).min(total_hours);
-            let end_probe = if blk_end < total_hours {
-                off_at(blk_end)
-            } else {
-                off_at(total_hours - 1)
-            };
-
-            if prev_off == end_probe {
-                offsets_min[blk_start..blk_end].fill(prev_off);
-            } else {
-                // Binary search exact transition hour within [blk_start, blk_end)
-                let mut lo = blk_start;
-                let mut hi = blk_end;
-                while lo + 1 < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if off_at(mid) == prev_off {
+        while start < total_hours {
+            let mut end = (start + STEP).min(total_hours);
+            let mut next_off = off_at(end);
+            if prev_off != next_off {
+                let mut lo = start;
+                while lo + 1 < end {
+                    let mid = lo + (end - lo) / 2;
+                    let mid_off = off_at(mid);
+                    if mid_off == prev_off {
                         lo = mid;
                     } else {
-                        hi = mid;
-                    }
-                }
-                offsets_min[blk_start..=lo].fill(prev_off);
-                if hi < blk_end {
-                    // Verify remaining tail of block in case end_probe was at blk_end
-                    let after_off = off_at(hi);
-                    if after_off == end_probe {
-                        offsets_min[hi..blk_end].fill(after_off);
-                    } else {
-                        for idx in hi..blk_end {
-                            offsets_min[idx] = off_at(idx);
-                        }
+                        end = mid;
+                        next_off = mid_off;
                     }
                 }
             }
-
-            prev_off = end_probe;
-            blk_start = blk_end;
+            offsets_min[start..end].fill(prev_off);
+            if prev_off != next_off
+                && system_offset_seconds(hour_start(end) - 1) != i32::from(prev_off) * 60
+            {
+                offsets_min[end - 1] = UNCACHED;
+            }
+            prev_off = next_off;
+            start = end;
         }
 
         HourlyTzTable {
-            start_hour,
+            start_ms: start_hour * 3_600_000,
             offsets_min,
         }
     })
 }
 
-fn win32_offset_minutes_at(y: i32, m: u32, d: u32, hh: u16, mm: u16) -> i16 {
+#[cfg(windows)]
+fn system_offset_seconds(utc_seconds: i64) -> i32 {
+    let (y, m, d) = day_number_to_ymd(utc_seconds.div_euclid(86_400));
+    let Ok(year) = u16::try_from(y) else {
+        return 0;
+    };
+    let time = utc_seconds.rem_euclid(86_400);
     let utc_st = SYSTEMTIME {
-        wYear: y as u16,
+        wYear: year,
         wMonth: m as u16,
         wDayOfWeek: 0,
         wDay: d as u16,
-        wHour: hh,
-        wMinute: mm,
-        wSecond: 0,
+        wHour: (time / 3600) as u16,
+        wMinute: (time / 60 % 60) as u16,
+        wSecond: (time % 60) as u16,
         wMilliseconds: 0,
     };
-    let mut loc_st = SYSTEMTIME {
-        wYear: 0,
-        wMonth: 0,
-        wDayOfWeek: 0,
-        wDay: 0,
-        wHour: 0,
-        wMinute: 0,
-        wSecond: 0,
-        wMilliseconds: 0,
-    };
+    let mut loc_st = utc_st;
     let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut loc_st) };
     if ok == 0 {
         return 0;
     }
-    let utc_mins =
-        ymd_to_day_number(y, m, d) * 1440 + (hh as i64) * 60 + (mm as i64);
-    let loc_mins = ymd_to_day_number(loc_st.wYear as i32, loc_st.wMonth as u32, loc_st.wDay as u32)
-        * 1440
-        + (loc_st.wHour as i64) * 60
-        + (loc_st.wMinute as i64);
-    (loc_mins - utc_mins) as i16
+    let day = ymd_to_day_number(
+        loc_st.wYear as i32,
+        loc_st.wMonth as u32,
+        loc_st.wDay as u32,
+    );
+    let local_seconds = day * 86_400
+        + i64::from(loc_st.wHour) * 3600
+        + i64::from(loc_st.wMinute) * 60
+        + i64::from(loc_st.wSecond);
+    (local_seconds - utc_seconds) as i32
+}
+
+#[cfg(unix)]
+fn system_offset_seconds(utc_seconds: i64) -> i32 {
+    let timestamp = match libc::time_t::try_from(utc_seconds) {
+        Ok(timestamp) => timestamp,
+        Err(_) => return 0,
+    };
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: localtime_r writes to caller-owned storage. Only read it on success.
+    unsafe {
+        if libc::localtime_r(&timestamp, local.as_mut_ptr()).is_null() {
+            return 0;
+        }
+        local.assume_init().tm_gmtoff as i32
+    }
+}
+
+/// Local timestamp for the CLI's default output filename.
+pub fn format_local_stamp_now() -> String {
+    #[cfg(windows)]
+    let (y, m, d, hh, mm, ss) = {
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st = std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
+        // SAFETY: GetLocalTime always initializes the supplied SYSTEMTIME.
+        let st = unsafe {
+            GetLocalTime(st.as_mut_ptr());
+            st.assume_init()
+        };
+        (
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        )
+    };
+    #[cfg(unix)]
+    let (y, m, d, hh, mm, ss) = {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let utc = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let local = utc + i64::from(system_offset_seconds(utc));
+        let (y, m, d) = day_number_to_ymd(local.div_euclid(86_400));
+        let time = local.rem_euclid(86_400);
+        (y, m, d, time / 3600, time / 60 % 60, time % 60)
+    };
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
 /// Convert UTC epoch milliseconds to local civil date `(year, month, day)`.
@@ -242,26 +280,40 @@ pub fn utc_ms_to_local_ymd(utc_ms: i64) -> (i32, u32, u32) {
 #[inline]
 pub(crate) fn local_ms(utc_ms: i64) -> i64 {
     let tbl = get_tz_table();
-    let utc_hour = utc_ms.div_euclid(3_600_000);
-    let idx = utc_hour - tbl.start_hour;
-    let offset_ms = if idx >= 0 && (idx as usize) < tbl.offsets_min.len() {
-        (tbl.offsets_min[idx as usize] as i64) * 60_000
+    // Times before the cache wrap to large unsigned deltas and fail the same bounds check.
+    let idx = utc_ms.wrapping_sub(tbl.start_ms) as u64 / 3_600_000;
+    if idx < tbl.offsets_min.len() as u64 {
+        let minutes = tbl.offsets_min[idx as usize];
+        if minutes != UNCACHED {
+            return utc_ms + i64::from(minutes) * 60_000;
+        }
+    }
+    let seconds = system_offset_seconds(utc_ms.div_euclid(1000));
+    utc_ms.saturating_add(i64::from(seconds) * 1000)
+}
+
+fn local_to_utc_ms(wall_ms: i64) -> i64 {
+    // Try the preceding day's offset first. This picks the earlier occurrence
+    // of a repeated time and shifts a skipped time forward by the gap.
+    let prior = wall_ms - 86_400_000;
+    let first = wall_ms - (local_ms(prior) - prior);
+    let adjusted = first + (wall_ms - local_ms(first));
+    if adjusted != first && local_ms(adjusted) == wall_ms {
+        adjusted
     } else {
-        let day_num = utc_ms.div_euclid(86_400_000);
-        let rem_ms = utc_ms.rem_euclid(86_400_000);
-        let hh = (rem_ms / 3_600_000) as u16;
-        let mm = ((rem_ms % 3_600_000) / 60_000) as u16;
-        let (y, m, d) = day_number_to_ymd(day_num);
-        (win32_offset_minutes_at(y, m, d, hh, mm) as i64) * 60_000
-    };
-    utc_ms + offset_ms
+        first
+    }
 }
 
 /// Fast parser for ISO-8601 timestamps (e.g. `2026-11-20T18:53:10.123Z` or `+00:00` or `-05:00`) -> UTC epoch ms.
 #[inline]
 pub fn parse_iso_timestamp_ms(s: &[u8]) -> Option<i64> {
-    if s.len() < 19 || s[4] != b'-' || s[7] != b'-' || (s[10] != b'T' && s[10] != b' ' && s[10] != b't')
-        || s[13] != b':' || s[16] != b':'
+    if s.len() < 19
+        || s[4] != b'-'
+        || s[7] != b'-'
+        || (s[10] != b'T' && s[10] != b' ' && s[10] != b't')
+        || s[13] != b':'
+        || s[16] != b':'
     {
         return None;
     }
@@ -304,9 +356,7 @@ pub fn parse_iso_timestamp_ms(s: &[u8]) -> Option<i64> {
         + millis;
 
     if pos >= s.len() {
-        // Local ISO without Z/offset: convert using local offset
-        let off_min = win32_offset_minutes_at(y, m, d, hh as u16, mm as u16) as i64;
-        return Some(base_ms - off_min * 60_000);
+        return Some(local_to_utc_ms(base_ms));
     }
 
     match s[pos] {
@@ -546,4 +596,114 @@ pub fn make_most_active_day(date_key: &str, count: u64) -> Option<MostActiveDay>
         formatted_date: format_date_short(m, d),
         weekday_name: WEEKDAY_NAMES_FULL[dow].to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timestamp(iso: &str) -> i64 {
+        parse_iso_timestamp_ms(iso.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn local_stamp_has_cli_filename_format() {
+        let stamp = format_local_stamp_now();
+        assert_eq!(stamp.len(), 15);
+        assert_eq!(stamp.as_bytes()[8], b'-');
+        assert!(stamp[..8]
+            .bytes()
+            .chain(stamp[9..].bytes())
+            .all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn local_ms_matches_system_across_cache_boundaries() {
+        let start = timestamp("2020-01-01T00:00:00Z");
+        let end = timestamp("2032-01-01T00:00:00Z");
+        let boundaries = [-1, 0, start - 1, start, end - 1, end];
+        for ms in boundaries
+            .into_iter()
+            .chain((start..end).step_by(86_400_000))
+        {
+            let seconds = system_offset_seconds(ms.div_euclid(1000));
+            assert_eq!(local_ms(ms) - ms, i64::from(seconds) * 1000, "{ms}");
+        }
+    }
+
+    #[test]
+    fn local_and_explicit_iso_offsets_preserve_milliseconds() {
+        let local = timestamp("2024-02-29T12:34:56.789");
+        assert_eq!(local_ms(local), timestamp("2024-02-29T12:34:56.789Z"));
+        assert_eq!(
+            timestamp("2025-01-01T00:00:00.123+05:45"),
+            timestamp("2024-12-31T18:15:00.123Z")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_time_zones() {
+        // Both libc and the hourly cache can retain the first zone they see.
+        // Start a fresh copy of this test for each zone, leaving the parent TZ alone.
+        const CHILD_ZONE: &str = "AGENT_WRAPPED_TEST_ZONE";
+        let Ok(zone) = std::env::var(CHILD_ZONE) else {
+            for zone in [
+                "Asia/Kathmandu",
+                "America/Los_Angeles",
+                "Australia/Lord_Howe",
+            ] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "dates::tests::unix_time_zones"])
+                    .env(CHILD_ZONE, zone)
+                    .env("TZ", zone)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "TZ={zone}");
+            }
+            return;
+        };
+
+        let transition = |utc: &str, before: i64, after: i64| {
+            let ms = timestamp(utc);
+            assert_eq!(local_ms(ms - 1), ms - 1 + before * 60_000);
+            assert_eq!(local_ms(ms), ms + after * 60_000);
+        };
+        match zone.as_str() {
+            "Asia/Kathmandu" => {
+                let midnight = timestamp("2024-12-31T18:15:00Z");
+                assert_eq!(utc_ms_to_local_ymd(midnight - 1), (2024, 12, 31));
+                assert_eq!(utc_ms_to_local_ymd(midnight), (2025, 1, 1));
+                assert_eq!(timestamp("2025-01-01T00:00:00"), midnight);
+                for utc in ["2019-12-31T23:59:59.999Z", "2032-01-01T00:00:00Z"] {
+                    let ms = timestamp(utc);
+                    assert_eq!(local_ms(ms) - ms, 345 * 60_000);
+                }
+            }
+            "America/Los_Angeles" => {
+                transition("2024-03-10T10:00:00Z", -480, -420);
+                transition("2024-11-03T09:00:00Z", -420, -480);
+                let skipped = timestamp("2024-03-10T02:15:00");
+                assert_eq!(skipped, timestamp("2024-03-10T10:15:00Z"));
+                assert_eq!(skipped, timestamp("2024-03-10T03:15:00"));
+                assert_eq!(
+                    timestamp("2024-11-03T01:30:00"),
+                    timestamp("2024-11-03T08:30:00Z")
+                );
+                assert_eq!(
+                    utc_ms_to_local_ymd(timestamp("2025-01-01T07:59:59Z")),
+                    (2024, 12, 31)
+                );
+            }
+            "Australia/Lord_Howe" => {
+                transition("2024-04-06T15:00:00Z", 660, 630);
+                transition("2024-10-05T15:30:00Z", 630, 660);
+                assert_eq!(
+                    timestamp("2024-10-06T02:15:00"),
+                    timestamp("2024-10-05T15:45:00Z")
+                );
+            }
+            _ => panic!("unexpected test zone {zone}"),
+        }
+    }
 }

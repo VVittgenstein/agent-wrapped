@@ -4,7 +4,7 @@
 /wrapped-output/
 *.tgz
 
-# Native debug symbols (keep vendor/agent-wrapped.exe tracked for npm packaging)
+# Native debug symbols (keep vendor/agent-wrapped.exe as the Windows 1.1.2 baseline)
 /vendor/*.pdb
 !/vendor/agent-wrapped.exe
 
