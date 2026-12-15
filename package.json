@@ -1,6 +1,6 @@
 {
   "name": "@vvittgenstein/agent-wrapped",
-  "version": "1.2.0-rc.1",
+  "version": "1.2.0",
   "description": "Fast native Rust year-in-review usage card generator for Claude Code, Codex, and Antigravity on Windows, Linux (glibc), and macOS",
   "license": "MIT",
   "author": "VVittgenstein",
@@ -21,11 +21,11 @@
     "agent-wrapped": "bin/agent-wrapped.mjs"
   },
   "optionalDependencies": {
-    "@vvittgenstein/agent-wrapped-win32-x64": "1.2.0-rc.1",
-    "@vvittgenstein/agent-wrapped-linux-x64-gnu": "1.2.0-rc.1",
-    "@vvittgenstein/agent-wrapped-linux-arm64-gnu": "1.2.0-rc.1",
-    "@vvittgenstein/agent-wrapped-darwin-x64": "1.2.0-rc.1",
-    "@vvittgenstein/agent-wrapped-darwin-arm64": "1.2.0-rc.1"
+    "@vvittgenstein/agent-wrapped-win32-x64": "1.2.0",
+    "@vvittgenstein/agent-wrapped-linux-x64-gnu": "1.2.0",
+    "@vvittgenstein/agent-wrapped-linux-arm64-gnu": "1.2.0",
+    "@vvittgenstein/agent-wrapped-darwin-x64": "1.2.0",
+    "@vvittgenstein/agent-wrapped-darwin-arm64": "1.2.0"
   },
   "files": [
     "bin/agent-wrapped.mjs",

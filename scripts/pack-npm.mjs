@@ -7,8 +7,9 @@ import { gzipSync } from "node:zlib";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const targets = ["win32-x64", "linux-x64-gnu", "linux-arm64-gnu", "darwin-x64", "darwin-arm64"];
-const usage = `node scripts/pack-npm.mjs --target root --out-dir DIR
-node scripts/pack-npm.mjs --target TARGET --binary FILE --out-dir DIR
+const usage = `node scripts/pack-npm.mjs --target root --out-dir DIR [--git-head SHA]
+node scripts/pack-npm.mjs --target TARGET --binary FILE --out-dir DIR [--git-head SHA]
+SHA: full Git commit ID (40 lowercase hexadecimal characters)
 TARGET: ${targets.join(", ")}
 Writes one npm .tgz and prints a JSON summary. Use a separate output directory for each build.`;
 
@@ -17,7 +18,7 @@ function options(args) {
   for (let i = 0; i < args.length; i += 2) {
     const flag = args[i];
     const value = args[i + 1];
-    if (!["--target", "--binary", "--out-dir"].includes(flag) || flag in opts ||
+    if (!["--target", "--binary", "--out-dir", "--git-head"].includes(flag) || flag in opts ||
         !value || value.startsWith("--")) throw new Error(usage);
     opts[flag] = value;
   }
@@ -25,7 +26,11 @@ function options(args) {
   if (!outDir || (target === "root" ? binary : !targets.includes(target) || !binary)) {
     throw new Error(usage);
   }
-  return { target, binary, outDir: resolve(outDir) };
+  const gitHead = opts["--git-head"];
+  if (gitHead !== undefined && !/^[0-9a-f]{40}$/.test(gitHead)) {
+    throw new Error("--git-head must be exactly 40 lowercase hexadecimal characters.");
+  }
+  return { target, binary, outDir: resolve(outDir), gitHead };
 }
 
 const sha256 = data => createHash("sha256").update(data).digest("hex");
@@ -209,7 +214,7 @@ function archive(files) {
   return tgz;
 }
 
-function pack({ target, binary, outDir }) {
+function pack({ target, binary, outDir, gitHead }) {
   const root = JSON.parse(text("package.json"));
   const { name, version, license, repository, engines, optionalDependencies } = root;
   if (name !== "@vvittgenstein/agent-wrapped" || !/^\d+\.\d+\.\d+(-[\w.-]+)?$/.test(version) ||
@@ -234,6 +239,7 @@ function pack({ target, binary, outDir }) {
       files: Object.keys(files),
     };
   }
+  manifest.gitHead = gitHead;
   files["package.json"] = JSON.stringify(manifest, null, 2) + "\n";
   const tgz = archive(files);
   const filename = `${manifest.name.slice(1).replace("/", "-")}-${version}.tgz`;

@@ -1,6 +1,6 @@
 [package]
 name = "agent-wrapped"
-version = "1.2.0-rc.1"
+version = "1.2.0"
 edition = "2021"
 license = "MIT"
 

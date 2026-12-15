@@ -1,21 +1,30 @@
 # agent-wrapped
 
-Native Rust year-in-review usage card generator for **Claude Code**, **Codex**, and **Antigravity**.
+Generate year-in-review PNG cards for **Claude Code**, **Codex**, and **Antigravity** on Windows, Linux, and macOS.
 
-`agent-wrapped` scans local session files in parallel and summarizes tokens, sessions, streaks, projects, and models in annual PNG cards.
+`agent-wrapped` scans local session files in parallel and summarizes tokens, sessions, streaks, projects, and models. It skips clients with no activity in the selected year.
 
-> **The published npm release `1.1.2` supports Windows x64 only.** This checkout uses `1.2.0-rc.1` as a temporary local version for the unpublished cross-platform candidate. Native Linux and macOS verification is pending.
+## Quick Start
 
-## Features
+With Node.js 18 or later and npm, run the same command on all five platforms. Add `-t` to include a daily token rate chart covering up to 360 days.
 
-- **One command for three clients**. The default run skips clients with no activity in the selected year. Missing clients alone do not cause an error.
-- **High-resolution PNG output**. Cards use embedded `IBM Plex Mono` fonts and measure `1500x1400` pixels. Linux and macOS can render them without a desktop session.
-- **Windows Clipboard History**. With history enabled, a background process copies multiple cards in order, with the optional token rate chart last. Use `Win+V` to choose a card. With history disabled, only the last image is copied.
-- **Runtime CPU detection**. The Claude Code scanner selects its optimized x64 path when AVX2, BMI1, BMI2, and LZCNT are available. Other CPUs use the portable scanner.
+```sh
+npx @vvittgenstein/agent-wrapped
+npx @vvittgenstein/agent-wrapped -t
+```
 
-## Candidate Platforms
+By default, the command saves `1500x1400` PNG cards under `./wrapped-output/`. Linux and macOS write files without a desktop session. Windows also copies images to the clipboard unless you pass `--no-clipboard`.
 
-| Host | npm target | Rust target |
+To pin this release, run `npx @vvittgenstein/agent-wrapped@1.2.0`. For a global install, keep npm's optional dependencies enabled so it can install the matching native executable.
+
+```sh
+npm install -g @vvittgenstein/agent-wrapped
+agent-wrapped -t
+```
+
+## Supported Platforms
+
+| Host | Target ID | Rust target |
 |---|---|---|
 | Windows x64 | `win32-x64` | `x86_64-pc-windows-msvc` |
 | Linux x64 (glibc) | `linux-x64-gnu` | `x86_64-unknown-linux-gnu` |
@@ -23,30 +32,20 @@ Native Rust year-in-review usage card generator for **Claude Code**, **Codex**, 
 | macOS Intel | `darwin-x64` | `x86_64-apple-darwin` |
 | macOS Apple Silicon | `darwin-arm64` | `aarch64-apple-darwin` |
 
-The npm launcher requires Node.js `>=18.0.0` and selects a package for the OS and architecture of the running Node.js process. On Linux, it rejects musl, an unidentified libc, or a glibc version older than the native package requires. The native executable runs independently of Node.js.
+The npm launcher selects the package for the OS and architecture of the running Node.js process. Each native executable embeds the IBM Plex Mono fonts and runs independently of Node.js.
 
-## Quick Start
+- **Linux**. The prebuilt 1.2.0 binaries for x64 and arm64 require glibc 2.39 or later. The launcher checks the installed version against the native package's `glibcRequired` field. It rejects older versions, musl, and unidentified C libraries.
+- **macOS** builds are separate for Intel and Apple Silicon. The test workflow targets macOS 15 on both architectures. Compatibility with untested macOS versions is not guaranteed.
 
-### Published Windows x64 Release
+### Standalone Downloads
 
-Run the published version with `npx`. Add `-t` to include a daily token rate chart covering up to 360 days.
-
-```powershell
-npx @vvittgenstein/agent-wrapped
-npx @vvittgenstein/agent-wrapped -t
-```
-
-To request that exact release, use `npx @vvittgenstein/agent-wrapped@1.1.2`. Existing global installs can still run `agent-wrapped` or `agent-wrapped -t` directly.
-
-### Unreleased Candidate
-
-With the [build prerequisites](#building-from-source) installed, run the candidate directly from the repository root.
+From the GitHub release, download `agent-wrapped-1.2.0-<ID>.tar.gz` for the target ID above and `SHA256SUMS.txt`. Before extracting, compare the archive's SHA-256 hash with the entry for that exact filename. For example, on Linux x64, run the following in the download directory.
 
 ```sh
-cargo run --release --locked -- -t --no-clipboard
+sha256sum agent-wrapped-1.2.0-linux-x64-gnu.tar.gz
 ```
 
-In the examples below, `agent-wrapped` stands for the native executable or installed command. With Cargo, put the same arguments after `cargo run --release --locked --`.
+On macOS, use `shasum -a 256` with the archive filename. In Windows PowerShell, use `Get-FileHash -Algorithm SHA256` with the filename. If the hashes match, extract the archive and run `./agent-wrapped` on Linux or macOS, or `.\agent-wrapped.exe` on Windows.
 
 ## Usage
 
@@ -77,7 +76,7 @@ agent-wrapped --json-timings
 agent-wrapped --no-save --no-clipboard --json-timings
 ```
 
-On **Windows**, `--no-save` alone sends cards to the clipboard. Use `--sync-clipboard` to wait for the multi-card Clipboard History operation.
+On **Windows**, `--no-save` alone sends cards to the clipboard. With Clipboard History enabled, a background process copies multiple cards in order, with the optional token rate chart last. Use `Win+V` to choose a card or `--sync-clipboard` to wait for the copies to finish. With history disabled, only the last image is copied.
 
 On **Linux and macOS**, clipboard output is unavailable. The command rejects `--sync-clipboard` and requires `--no-clipboard` whenever you pass `--no-save`.
 
@@ -122,7 +121,7 @@ The native scanner and renderer work offline. By default, the scanner looks for 
 
 The scanner reuses local file summaries based on file size and modification time. Set `WRAPPED_CACHE_DIR` to override the cache directory or pass `--no-cache` to skip reading and writing the incremental cache.
 
-The first run after an upgrade may rebuild cached summaries. Changing the client data directory or local time zone can also trigger a rescan.
+The first run after upgrading to 1.2.0 may rebuild cached summaries from earlier versions. Changing a client's data directory or the local time zone can also invalidate cached results and trigger a rescan.
 
 | Platform | Default cache directory |
 |---|---|
@@ -137,6 +136,7 @@ Use stable Rust for the native host target above and a C toolchain for bundled S
 ```sh
 cargo test --locked
 cargo build --release --locked
+cargo run --release --locked -- -t --no-clipboard
 ```
 
 The default release path is `target/release/agent-wrapped` (`agent-wrapped.exe` on Windows). Substitute your `CARGO_TARGET_DIR` for `target` if set.
@@ -152,7 +152,7 @@ AGENT_WRAPPED_TEST_BINARY=target/release/agent-wrapped node --test tests/npm.tes
 python3 tests/cross_platform.py --binary target/release/agent-wrapped --iterations 5
 ```
 
-On Windows x64, compare the new build with the original `1.1.2` executable in PowerShell.
+On Windows x64, use PowerShell to compare a fresh build with `vendor/agent-wrapped.exe`. That file is the historical Windows 1.1.2 baseline for regression tests. The 1.2.0 launcher uses the native npm package.
 
 ```powershell
 $env:AGENT_WRAPPED_TEST_BINARY = 'target\release\agent-wrapped.exe'
@@ -166,7 +166,7 @@ The [native test workflow](.github/workflows/platforms.yml) defines jobs for all
 
 ### Local npm Packaging
 
-The candidate root package contains the launcher, metadata, and documentation. It pins five optional `@vvittgenstein/agent-wrapped-<target>` packages to its own version. The matching native package is required at runtime. Keep optional dependencies enabled (`--include=optional`) when installing local tarballs.
+The root package contains the launcher, metadata, and documentation. It pins five optional `@vvittgenstein/agent-wrapped-<ID>` packages to its own version. The matching native package is required at runtime. Keep optional dependencies enabled (`--include=optional`) when installing local tarballs.
 
 Use a fresh release executable for each target. The packer rejects the legacy `vendor/agent-wrapped.exe`. For example, on Linux x64 with glibc, create the root and matching native archives in separate directories.
 

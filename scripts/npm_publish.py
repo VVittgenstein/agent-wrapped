@@ -25,13 +25,17 @@ from contextlib import suppress
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import queue
 import re
 import shutil
+import stat
 import subprocess
+import tarfile
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -67,14 +71,32 @@ NPM_USERNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$")
 NPM_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SCOPED_PKG_RE = re.compile(r"^@([a-z0-9._-]+)/([a-z0-9._-]+)$")
 
-EXPECTED_PACK_FILES = frozenset({
+ROOT_PACKAGE_FILES = frozenset({
     "package.json",
     "bin/agent-wrapped.mjs",
-    "vendor/agent-wrapped.exe",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "README.md",
 })
+NATIVE_TARGETS = (
+    "win32-x64",
+    "linux-x64-gnu",
+    "linux-arm64-gnu",
+    "darwin-x64",
+    "darwin-arm64",
+)
+NATIVE_PACKAGE_BASES = frozenset(f"agent-wrapped-{target}" for target in NATIVE_TARGETS)
+NATIVE_TARGET_SPECS = {
+    "win32-x64": ("win32", "x64", None, "bin/agent-wrapped.exe"),
+    "linux-x64-gnu": ("linux", "x64", "glibc", "bin/agent-wrapped"),
+    "linux-arm64-gnu": ("linux", "arm64", "glibc", "bin/agent-wrapped"),
+    "darwin-x64": ("darwin", "x64", None, "bin/agent-wrapped"),
+    "darwin-arm64": ("darwin", "arm64", None, "bin/agent-wrapped"),
+}
+LEGACY_VENDOR_EXECUTABLE_SHA256 = (
+    "4dee90a8d853dec76771a2c1bd3b8f25de5805c7bede278c503ef5e71b3a2900"
+)
+PACKAGE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[\w.-]+)?$")
 
 SENSITIVE_JSON_KEYS = frozenset({
     "token",
@@ -112,14 +134,17 @@ Commands:
   whoami [--sync-scope] [--pkg-dir DIR]
       Verify the stored token against GET /-/whoami and optionally update
       package.json ("@<username>/agent-wrapped") and README.md to match.
-  pack-check [--pkg-dir DIR] [--allow-missing-binary]
-      Run npm pack --dry-run --json without credentials and verify tarball files.
-  publish [--dry-run] [--tag TAG] [--otp CODE] [--skip-whoami] [--pkg-dir DIR]
-      Verify vendor/agent-wrapped.exe and package scope, inject the token purely
+  pack-check [--pkg-dir DIR | --package-tarball FILE] [--allow-missing-binary]
+      Validate package contents and platform executables without credentials.
+  publish [--dry-run] [--tag TAG] [--skip-whoami]
+          [--pkg-dir DIR | --package-tarball FILE]
+      Verify package contents and scope, inject the token purely
       in child process memory, and run npm publish --access public.
-  stage [--dry-run] [--tag TAG] [--otp CODE] [--skip-whoami] [--pkg-dir DIR]
+  stage [--dry-run] [--tag TAG] [--skip-whoami] [--pkg-dir DIR]
       Run npm stage publish --access public with pure in-memory token injection
       for npm staged publishing.
+      Both dry runs use offline mode and skip credentials and account checks.
+      Command-line OTPs are disabled because process arguments can be inspected.
   help | version
 
 Exit codes:
@@ -249,6 +274,17 @@ def resolve_pkg_dir(raw_pkg_dir: str | None = None) -> Path:
     if not (pkg_dir / "package.json").is_file():
         raise UsageError(f"package.json was not found in directory: {pkg_dir}")
     return pkg_dir
+
+
+def resolve_package_tarball(raw_path: str) -> Path:
+    tarball = Path(raw_path).absolute()
+    try:
+        info = tarball.lstat()
+    except OSError:
+        raise UsageError(f"Package tarball does not exist: {tarball}") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise UsageError(f"Package tarball must be a regular file: {tarball}")
+    return tarball
 
 
 def redact_text(text: str | None, secret: str | None) -> str | None:
@@ -575,67 +611,71 @@ def read_stdin_bytes(timeout_sec: float = STDIN_IDLE_SECONDS) -> bytes:
 
 
 def query_npm_whoami(secret: str, registry_origin: str, is_loopback: bool) -> str:
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
     url = f"{registry_origin}/-/whoami"
     req = urllib.request.Request(
         url,
         method="GET",
         headers={
-            "Authorization": f"Bearer {secret}",
             "Accept": "application/json",
             "User-Agent": f"agent-wrapped-npm-publish/{VERSION}",
         },
     )
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        if is_loopback
-        else urllib.request.build_opener()
-    )
+    req.add_unredirected_header("Authorization", f"Bearer {secret}")
     try:
+        handlers = [NoRedirect()]
+        if is_loopback:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-            raw_body = resp.read().decode("utf-8", errors="replace")
+            raw_body = resp.read()
     except urllib.error.HTTPError as exc:
-        detail = ""
+        # Error bodies, Location headers and exception details can echo credentials.
         with suppress(Exception):
-            detail = exc.read().decode("utf-8", errors="replace")[:400].strip()
-        safe_detail = redact_text(detail, secret)
-        msg = f"npm /-/whoami failed with HTTP {exc.code}"
-        if safe_detail:
-            msg += f": {safe_detail}"
-        raise PublishHelperError(msg) from None
-    except urllib.error.URLError as exc:
-        reason = redact_text(str(exc.reason), secret)
-        raise PublishHelperError(f"Failed to reach {url}: {reason}") from None
-    except OSError as exc:
-        raise PublishHelperError(
-            f"Network error contacting {url}: {redact_text(str(exc), secret)}"
-        ) from None
+            exc.close()
+        raise PublishHelperError(f"npm /-/whoami failed with HTTP {exc.code}.") from None
+    except Exception:
+        raise PublishHelperError("npm /-/whoami request failed.") from None
 
     try:
-        payload = json.loads(raw_body)
-    except json.JSONDecodeError as exc:
-        raise PublishHelperError(f"Invalid JSON returned from {url}: {exc}") from None
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise PublishHelperError("Invalid JSON returned by npm /-/whoami.") from None
 
     if not isinstance(payload, dict) or not isinstance(payload.get("username"), str):
-        raise PublishHelperError(f"Unexpected /-/whoami payload structure from {url}.")
+        raise PublishHelperError("Unexpected npm /-/whoami payload structure.")
 
     username = payload["username"].strip()
     scope = username.lower()
-    if not NPM_USERNAME_RE.fullmatch(scope):
-        raise PublishHelperError(
-            f"Registry returned an unsupported npm username format: {redact_text(username, secret)!r}"
-        )
+    if not NPM_USERNAME_RE.fullmatch(scope) or secret.lower() in scope:
+        raise PublishHelperError("Registry returned an unsupported npm username.")
     return username
 
 
 def read_package_json(pkg_dir: Path) -> dict[str, Any]:
     pkg_json_path = pkg_dir / "package.json"
     try:
-        data = json.loads(pkg_json_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(
+            pkg_json_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_json_object_without_duplicate_keys,
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         raise UsageError(f"Failed to parse {pkg_json_path}: {exc}") from None
     if not isinstance(data, dict):
         raise UsageError(f"{pkg_json_path} must contain a JSON object.")
     return data
+
+
+def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
 
 
 def split_scoped_package_name(pkg_name: str) -> tuple[str, str]:
@@ -645,6 +685,253 @@ def split_scoped_package_name(pkg_name: str) -> tuple[str, str]:
             f"package.json 'name' must use scoped format '@<scope>/<name>', got: {pkg_name!r}"
         )
     return m.group(1), m.group(2)
+
+
+def _require_exact_string_list(value: Any, expected: set[str], field: str) -> None:
+    if (
+        not isinstance(value, list)
+        or any(not isinstance(item, str) for item in value)
+        or len(value) != len(expected)
+        or set(value) != expected
+    ):
+        raise UsageError(f"package.json '{field}' must contain exactly {sorted(expected)}.")
+
+
+def _reject_sensitive_manifest_keys(value: Any, where: str = "package.json") -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if str(key).lower() in SENSITIVE_JSON_KEYS:
+                raise UsageError(f"Refusing to publish {where} with sensitive field {key!r}.")
+            _reject_sensitive_manifest_keys(child, f"{where}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            _reject_sensitive_manifest_keys(child, f"{where}[{index}]")
+
+
+def package_layout(pkg_data: dict[str, Any]) -> dict[str, Any]:
+    """Validate the root or platform package manifest and return its file contract."""
+    _reject_sensitive_manifest_keys(pkg_data)
+    package_name = pkg_data.get("name")
+    version = pkg_data.get("version")
+    if not isinstance(package_name, str) or not isinstance(version, str):
+        raise UsageError("package.json must contain string 'name' and 'version' fields.")
+    if not PACKAGE_VERSION_RE.fullmatch(version):
+        raise UsageError(f"Unsupported package version format: {version!r}")
+    scope, base = split_scoped_package_name(package_name)
+
+    scripts = pkg_data.get("scripts", {})
+    if not isinstance(scripts, dict) or scripts:
+        raise UsageError("Refusing to publish package.json with lifecycle or other scripts.")
+    for dependency_field in ("dependencies", "devDependencies", "peerDependencies"):
+        if pkg_data.get(dependency_field):
+            raise UsageError(f"package.json '{dependency_field}' must be empty or absent.")
+    for field in ("tag", "publishConfig", "registry", "access", "dist-tags"):
+        if field in pkg_data:
+            raise UsageError(f"Refusing package.json with a '{field}' publish override.")
+
+    if "glibcRequired" in pkg_data and not base.startswith("agent-wrapped-linux-"):
+        raise UsageError("Only Linux platform packages may declare glibcRequired.")
+    if base == "agent-wrapped":
+        _require_exact_string_list(
+            pkg_data.get("os"),
+            {"win32", "linux", "darwin"},
+            "os",
+        )
+        _require_exact_string_list(pkg_data.get("cpu"), {"x64", "arm64"}, "cpu")
+        _require_exact_string_list(
+            pkg_data.get("files"),
+            {"bin/agent-wrapped.mjs", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"},
+            "files",
+        )
+        if pkg_data.get("bin") != {"agent-wrapped": "bin/agent-wrapped.mjs"}:
+            raise UsageError("Root package.json must expose only the agent-wrapped launcher.")
+        optional = pkg_data.get("optionalDependencies")
+        expected_optional = {
+            f"@{scope}/agent-wrapped-{target}": version for target in NATIVE_TARGETS
+        }
+        if optional != expected_optional:
+            raise UsageError(
+                "Root package.json optionalDependencies must list exactly the five platform "
+                "packages at the root package version."
+            )
+        if pkg_data.get("libc") is not None:
+            raise UsageError("Root package.json must not declare a platform-specific libc.")
+        return {
+            "name": package_name,
+            "version": version,
+            "package_type": "root",
+            "target": None,
+            "binary_path": None,
+            "expected_files": set(ROOT_PACKAGE_FILES),
+        }
+
+    if base not in NATIVE_PACKAGE_BASES:
+        raise UsageError(
+            "Package name must be the root agent-wrapped package or one of its five platform packages."
+        )
+    root_manifest = read_package_json(REPO_ROOT)
+    if root_manifest.get("version") != version:
+        raise UsageError(
+            "Platform package version must match the root package version in the current checkout."
+        )
+    target = base.removeprefix("agent-wrapped-")
+    platform, cpu, libc, binary_path = NATIVE_TARGET_SPECS[target]
+    _require_exact_string_list(pkg_data.get("os"), {platform}, "os")
+    _require_exact_string_list(pkg_data.get("cpu"), {cpu}, "cpu")
+    if libc is None:
+        if pkg_data.get("libc") is not None:
+            raise UsageError(f"package.json for {target} must not declare libc.")
+    else:
+        _require_exact_string_list(pkg_data.get("libc"), {libc}, "libc")
+        required = pkg_data.get("glibcRequired")
+        if not isinstance(required, str) or not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", required):
+            raise UsageError("Linux packages require a numeric glibcRequired string such as '2.36'.")
+    if pkg_data.get("bin") is not None:
+        raise UsageError("Platform packages must not register a separate npm bin command.")
+    if pkg_data.get("optionalDependencies") not in (None, {}):
+        raise UsageError("Platform packages must not declare optionalDependencies.")
+    _require_exact_string_list(
+        pkg_data.get("files"),
+        {"LICENSE", "THIRD_PARTY_NOTICES.md", binary_path},
+        "files",
+    )
+    return {
+        "name": package_name,
+        "version": version,
+        "package_type": "native",
+        "target": target,
+        "binary_path": binary_path,
+        "expected_files": {
+            "package.json",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            binary_path,
+        },
+    }
+
+
+def validate_native_executable(path: Path, target: str) -> str:
+    try:
+        info = path.lstat()
+    except OSError:
+        raise UsageError(f"Required native executable is missing: {path}") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        raise UsageError(f"Native executable must be a non-empty regular file: {path}")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise UsageError(f"Unable to read native executable {path}: {exc}") from None
+    return validate_native_executable_data(data, target, str(path))
+
+
+def validate_native_executable_data(data: bytes, target: str, source: str) -> str:
+    """Validate native executable format, architecture, and legacy Windows payload hash."""
+    digest = hashlib.sha256(data).hexdigest()
+    if digest == LEGACY_VENDOR_EXECUTABLE_SHA256:
+        raise UsageError("Refusing the legacy vendor executable from the v1.1.2 package.")
+
+    platform, cpu, _libc, _binary_path = NATIVE_TARGET_SPECS[target]
+    valid = False
+    if platform == "win32":
+        if len(data) >= 64 and data[:2] == b"MZ":
+            pe = int.from_bytes(data[60:64], "little")
+            if pe >= 64 and pe + 26 <= len(data) and data[pe : pe + 4] == b"PE\0\0":
+                machine = int.from_bytes(data[pe + 4 : pe + 6], "little")
+                sections = int.from_bytes(data[pe + 6 : pe + 8], "little")
+                optional_size = int.from_bytes(data[pe + 20 : pe + 22], "little")
+                characteristics = int.from_bytes(data[pe + 22 : pe + 24], "little")
+                optional_magic = (
+                    int.from_bytes(data[pe + 24 : pe + 26], "little")
+                    if optional_size >= 2
+                    else 0
+                )
+                valid = (
+                    machine == 0x8664
+                    and sections > 0
+                    and characteristics & 0x2002 == 2
+                    and optional_size >= 112
+                    and optional_magic == 0x20B
+                    and pe + 24 + optional_size + 40 * sections <= len(data)
+                )
+    elif platform == "linux":
+        if (
+            len(data) >= 64
+            and data[:4] == b"\x7fELF"
+            and data[4:7] == b"\x02\x01\x01"
+            and int.from_bytes(data[16:18], "little") in (2, 3)
+            and int.from_bytes(data[18:20], "little")
+            == (62 if cpu == "x64" else 183)
+        ):
+            ph_start = int.from_bytes(data[32:40], "little")
+            ph_size = int.from_bytes(data[54:56], "little")
+            ph_count = int.from_bytes(data[56:58], "little")
+            if (
+                ph_start >= 64
+                and ph_size == 56
+                and ph_start + ph_size * ph_count <= len(data)
+            ):
+                expected_loader = (
+                    "ld-linux-x86-64.so.2"
+                    if cpu == "x64"
+                    else "ld-linux-aarch64.so.1"
+                )
+                interpreter: str | None = None
+                executable_load = False
+                valid = True
+                for index in range(ph_count):
+                    offset = ph_start + index * ph_size
+                    segment_type = int.from_bytes(data[offset : offset + 4], "little")
+                    flags = int.from_bytes(data[offset + 4 : offset + 8], "little")
+                    file_offset = int.from_bytes(data[offset + 8 : offset + 16], "little")
+                    file_size = int.from_bytes(data[offset + 32 : offset + 40], "little")
+                    if file_offset + file_size > len(data):
+                        valid = False
+                        break
+                    if segment_type == 1 and file_size and flags & 1:
+                        executable_load = True
+                    if segment_type == 3:
+                        if (
+                            interpreter is not None
+                            or file_size < 2
+                            or data[file_offset + file_size - 1] != 0
+                        ):
+                            valid = False
+                            break
+                        try:
+                            interpreter = data[file_offset : file_offset + file_size - 1].decode(
+                                "utf-8"
+                            )
+                        except UnicodeDecodeError:
+                            valid = False
+                            break
+                valid = (
+                    valid
+                    and executable_load
+                    and interpreter is not None
+                    and interpreter.startswith("/")
+                    and Path(interpreter).name == expected_loader
+                )
+    elif platform == "darwin" and len(data) >= 32:
+        cpu_type = int.from_bytes(data[4:8], "little")
+        command_count = int.from_bytes(data[16:20], "little")
+        command_size = int.from_bytes(data[20:24], "little")
+        valid = (
+            int.from_bytes(data[:4], "little") == 0xFEEDFACF
+            and cpu_type == (0x01000007 if cpu == "x64" else 0x0100000C)
+            and int.from_bytes(data[12:16], "little") == 2
+            and command_count > 0
+            and command_size >= command_count * 8
+            and 32 + command_size <= len(data)
+        )
+
+    if not valid:
+        format_name = {
+            "win32": "PE32+ AMD64 executable",
+            "linux": "ELF64 executable with the target glibc loader",
+            "darwin": "thin Mach-O 64 executable",
+        }[platform]
+        raise UsageError(f"Native executable {source} is not a valid {target} {format_name}.")
+    return digest
 
 
 def resolve_node_and_npm_cli(is_test_target: bool) -> tuple[str, str]:
@@ -708,24 +995,39 @@ def build_npm_child_env(secret: str | None, registry_origin: str, is_loopback: b
     env: dict[str, str] = {}
     for k, v in os.environ.items():
         lower = k.lower()
-        if lower in ("npm_token", "node_auth_token") or "_authtoken" in lower:
+        if (
+            lower in ("npm_token", "node_auth_token")
+            or lower.startswith("npm_config_")
+            or "_authtoken" in lower
+        ):
             continue
-        if lower.startswith("npm_publish_test_"):
+        if lower.startswith(("npm_publish_test_", "node_", "openssl_", "ld_", "dyld_")):
             continue
         env[k] = v
 
     env["NO_UPDATE_NOTIFIER"] = "1"
+    env["npm_config_ignore_scripts"] = "true"
     env["npm_config_update_notifier"] = "false"
     env["npm_config_fund"] = "false"
     env["npm_config_audit"] = "false"
 
-    if secret is not None:
+    if secret is None:
+        env["npm_config_offline"] = "true"
+    else:
         env["npm_config_//registry.npmjs.org/:_authToken"] = secret
         if is_loopback:
             parsed = urllib.parse.urlparse(registry_origin)
             env[f"npm_config_//{parsed.netloc}/:_authToken"] = secret
 
     return env
+
+
+def _run_npm(command: list[str], *, env: dict[str, str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    # npm 11 rejects duplicate config sources even when neither file exists.
+    with tempfile.TemporaryDirectory(prefix="agent-wrapped-npm-config-") as folder:
+        env["npm_config_userconfig"] = str(Path(folder) / "user-config")
+        env["npm_config_globalconfig"] = str(Path(folder) / "global-config")
+        return subprocess.run(command, env=env, **kwargs)
 
 
 # --------------------------------------------------------------- CLI Parsing
@@ -742,34 +1044,28 @@ def parse_options(
     while i < len(args):
         arg = args[i]
         if not arg.startswith("--") or arg == "--":
-            raise UsageError(f"Unrecognized positional argument: {arg}")
-        body = arg[2:]
-        if "=" in body:
-            name, val = body.split("=", 1)
-            if name in flag_options:
-                raise UsageError(f"--{name} is a boolean flag and does not take a value.")
-            if name not in value_options:
-                raise UsageError(f"Unsupported option: --{name}")
-            if name in opts:
-                raise UsageError(f"Duplicate option: --{name}")
-            opts[name] = val
-            i += 1
-            continue
-        name = body
-        if name in flag_options:
-            if name in opts:
-                raise UsageError(f"Duplicate option: --{name}")
-            opts[name] = True
-            i += 1
-            continue
-        if name not in value_options:
-            raise UsageError(f"Unsupported option: --{name}")
-        if i + 1 >= len(args):
-            raise UsageError(f"Missing value for option: --{name}")
+            raise UsageError("Unexpected positional argument.")
+        name, inline, value = arg[2:].partition("=")
+        if name == "otp":
+            raise UsageError("--otp is disabled because command-line arguments can expose codes.")
+        if name not in flag_options and name not in value_options:
+            raise UsageError("Unsupported option.")
         if name in opts:
             raise UsageError(f"Duplicate option: --{name}")
-        opts[name] = args[i + 1]
-        i += 2
+        i += 1
+        if name in flag_options:
+            if inline:
+                raise UsageError(f"--{name} is a boolean flag and does not take a value.")
+            opts[name] = True
+            continue
+        if not inline:
+            if i >= len(args):
+                raise UsageError(f"Missing value for option: --{name}")
+            value = args[i]
+            i += 1
+        if not value.strip() or value.lstrip().startswith("-"):
+            raise UsageError(f"Missing value for option: --{name}")
+        opts[name] = value
     return opts
 
 
@@ -921,6 +1217,21 @@ def cmd_whoami(raw_args: list[str]) -> tuple[dict[str, Any], int]:
         synced = False
         readme_updated = False
         if opts.get("sync-scope") and current_name != expected_name:
+            if pkg_base == "agent-wrapped" and pkg_data.get("optionalDependencies") is not None:
+                optional = pkg_data.get("optionalDependencies")
+                expected_old = {
+                    f"@{old_scope}/agent-wrapped-{target}": pkg_data.get("version")
+                    for target in NATIVE_TARGETS
+                }
+                if optional != expected_old:
+                    raise UsageError(
+                        "Cannot sync package scope because optionalDependencies do not match "
+                        "the five platform packages at the root version."
+                    )
+                pkg_data["optionalDependencies"] = {
+                    f"@{npm_scope}/agent-wrapped-{target}": pkg_data["version"]
+                    for target in NATIVE_TARGETS
+                }
             pkg_data["name"] = expected_name
             (pkg_dir / "package.json").write_text(
                 json.dumps(pkg_data, ensure_ascii=False, indent=2) + "\n",
@@ -965,14 +1276,19 @@ def cmd_whoami(raw_args: list[str]) -> tuple[dict[str, Any], int]:
         ) from None
 
 
-def cmd_pack_check(raw_args: list[str]) -> tuple[dict[str, Any], int]:
-    opts = parse_options(
-        raw_args,
-        value_options=frozenset({"pkg-dir"}),
-        flag_options=frozenset({"allow-missing-binary"}),
-    )
-    _target, is_test_target = resolve_target()
-    pkg_dir = resolve_pkg_dir(opts.get("pkg-dir"))
+def run_package_preflight(
+    pkg_dir: Path,
+    is_test_target: bool,
+) -> tuple[dict[str, Any], int, dict[str, Any], dict[str, Any]]:
+    pkg_data = read_package_json(pkg_dir)
+    layout = package_layout(pkg_data)
+    binary_sha256: str | None = None
+    if layout["binary_path"] is not None:
+        binary_sha256 = validate_native_executable(
+            pkg_dir / layout["binary_path"],
+            layout["target"],
+        )
+
     npmrc_snap = snapshot_npmrc_paths(pkg_dir)
     node_exe, npm_cli_js = resolve_node_and_npm_cli(is_test_target)
     child_env = build_npm_child_env(
@@ -982,8 +1298,15 @@ def cmd_pack_check(raw_args: list[str]) -> tuple[dict[str, Any], int]:
     )
 
     try:
-        proc = subprocess.run(
-            [node_exe, npm_cli_js, "pack", "--dry-run", "--json"],
+        proc = _run_npm(
+            [
+                node_exe,
+                npm_cli_js,
+                "pack",
+                "--dry-run",
+                "--json",
+                "--ignore-scripts",
+            ],
             cwd=str(pkg_dir),
             env=child_env,
             capture_output=True,
@@ -997,7 +1320,8 @@ def cmd_pack_check(raw_args: list[str]) -> tuple[dict[str, Any], int]:
 
     if proc.returncode != 0:
         raise PublishHelperError(
-            f"npm pack --dry-run failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            f"npm pack --dry-run failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip() or proc.stdout.strip()}"
         )
 
     try:
@@ -1009,36 +1333,59 @@ def cmd_pack_check(raw_args: list[str]) -> tuple[dict[str, Any], int]:
 
     if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], dict):
         raise PublishHelperError("Unexpected JSON payload from npm pack --dry-run --json.")
-
     entry = parsed[0]
     raw_files = entry.get("files")
     if not isinstance(raw_files, list):
         raise PublishHelperError("npm pack --dry-run --json output is missing 'files' list.")
 
     packed_paths: list[str] = []
+    invalid_entries = 0
+    mode_errors: list[str] = []
     for item in raw_files:
-        if isinstance(item, dict) and isinstance(item.get("path"), str):
-            packed_paths.append(item["path"].replace("\\", "/"))
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            invalid_entries += 1
+            continue
+        path = item["path"].replace("\\", "/")
+        if path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
+            invalid_entries += 1
+        if path == layout["binary_path"] and layout["target"] != "win32-x64" and item.get("mode") != 0o755:
+            mode_errors.append(path)
+        packed_paths.append(path)
 
     packed_set = set(packed_paths)
-    forbidden_hits = [
-        p
-        for p in packed_paths
-        if Path(p).name.lower() in (".npmrc", ".env")
-        or p.lower().endswith((".pyc", ".pdb"))
-    ]
-    unexpected_files = sorted(p for p in packed_set if p not in EXPECTED_PACK_FILES)
+    forbidden_hits = sorted(
+        {
+            p
+            for p in packed_paths
+            if Path(p).name.lower() in (".npmrc", ".env")
+            or p.lower().endswith((".pyc", ".pdb"))
+        }
+    )
+    unexpected_files = sorted(p for p in packed_set if p not in layout["expected_files"])
+    missing_required = sorted(p for p in layout["expected_files"] if p not in packed_set)
+    errors: list[str] = []
+    if invalid_entries:
+        errors.append(f"invalid file entries: {invalid_entries}")
+    if mode_errors:
+        errors.append(f"unexpected file modes: {sorted(mode_errors)}")
+    if len(packed_paths) != len(packed_set):
+        errors.append("duplicate package paths are present")
+    if entry.get("name") != layout["name"] or entry.get("version") != layout["version"]:
+        errors.append("npm pack metadata does not match package.json name and version")
+    if forbidden_hits:
+        errors.append(f"forbidden files present: {forbidden_hits}")
+    if unexpected_files:
+        errors.append(f"unexpected files present: {unexpected_files}")
+    if missing_required:
+        errors.append(f"missing required files: {missing_required}")
 
-    required = set(EXPECTED_PACK_FILES)
-    if opts.get("allow-missing-binary"):
-        required.discard("vendor/agent-wrapped.exe")
-    missing_required = sorted(p for p in required if p not in packed_set)
-
-    ok = not forbidden_hits and not unexpected_files and not missing_required
+    ok = not errors
     result: dict[str, Any] = {
         "ok": ok,
         "name": entry.get("name"),
         "version": entry.get("version"),
+        "package_type": layout["package_type"],
+        "target": layout["target"],
         "size": entry.get("size"),
         "unpacked_size": entry.get("unpackedSize"),
         "entry_count": len(packed_paths),
@@ -1046,26 +1393,181 @@ def cmd_pack_check(raw_args: list[str]) -> tuple[dict[str, Any], int]:
         "missing_required": missing_required,
         "unexpected_files": unexpected_files,
         "forbidden_files": forbidden_hits,
+        "native_sha256": binary_sha256,
     }
-    if not ok:
-        problems: list[str] = []
+    if errors:
+        result["error"] = "; ".join(errors)
+    return result, (EXIT_OK if ok else EXIT_FAILED), pkg_data, layout
+
+
+def run_tarball_preflight(
+    tarball: Path,
+) -> tuple[dict[str, Any], int, dict[str, Any], dict[str, Any]]:
+    try:
+        archive = tarfile.open(tarball, mode="r:gz")
+    except (OSError, tarfile.TarError) as exc:
+        raise UsageError(f"Unable to read package tarball {tarball}: {exc}") from None
+
+    with archive:
+        members = archive.getmembers()
+        members_by_path: dict[str, tarfile.TarInfo] = {}
+        invalid_paths: list[str] = []
+        non_regular: list[str] = []
+        duplicates: list[str] = []
+        for member in members:
+            path = member.name.replace("\\", "/")
+            if not path.startswith("package/"):
+                invalid_paths.append(path)
+                continue
+            relative = path[len("package/") :]
+            if (
+                not relative
+                or relative.startswith("/")
+                or any(part in ("", ".", "..") for part in relative.split("/"))
+            ):
+                invalid_paths.append(path)
+                continue
+            if not member.isfile():
+                non_regular.append(relative)
+                continue
+            if relative in members_by_path:
+                duplicates.append(relative)
+            else:
+                members_by_path[relative] = member
+
+        manifest_member = members_by_path.get("package.json")
+        if manifest_member is None:
+            raise UsageError(f"Package tarball {tarball} is missing package/package.json.")
+        if manifest_member.size > 1_048_576:
+            raise UsageError("Packaged package.json is larger than 1 MiB.")
+        manifest_stream = archive.extractfile(manifest_member)
+        if manifest_stream is None:
+            raise UsageError("Unable to read package.json from the package tarball.")
+        manifest_bytes = manifest_stream.read(manifest_member.size + 1)
+        if len(manifest_bytes) != manifest_member.size:
+            raise UsageError("Packaged package.json is truncated or has an invalid size.")
+        try:
+            pkg_data = json.loads(
+                manifest_bytes.decode("utf-8"),
+                object_pairs_hook=_json_object_without_duplicate_keys,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise UsageError(f"Packaged package.json is invalid: {exc}") from None
+        if not isinstance(pkg_data, dict):
+            raise UsageError("Packaged package.json must contain a JSON object.")
+        layout = package_layout(pkg_data)
+
+        packed_paths = sorted(members_by_path)
+        packed_set = set(packed_paths)
+        unexpected_files = sorted(p for p in packed_set if p not in layout["expected_files"])
+        missing_required = sorted(p for p in layout["expected_files"] if p not in packed_set)
+        forbidden_hits = sorted(
+            p
+            for p in packed_paths
+            if Path(p).name.lower() in (".npmrc", ".env")
+            or p.lower().endswith((".pyc", ".pdb"))
+        )
+        mode_errors: list[str] = []
+        for relative, member in members_by_path.items():
+            expected_mode = 0o755 if relative.startswith("bin/") else 0o644
+            if member.mode != expected_mode:
+                mode_errors.append(relative)
+
+        binary_data: bytes | None = None
+        unpacked_size = 0
+        for relative, member in members_by_path.items():
+            unpacked_size += member.size
+            stream = archive.extractfile(member)
+            if stream is None:
+                raise UsageError(f"Unable to read packaged file {relative}.")
+            chunks: list[bytes] = []
+            bytes_read = 0
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                if relative == layout["binary_path"]:
+                    chunks.append(chunk)
+            if bytes_read != member.size:
+                raise UsageError(f"Packaged file {relative} is truncated or has an invalid size.")
+            if relative == layout["binary_path"]:
+                binary_data = b"".join(chunks)
+
+        binary_sha256: str | None = None
+        if layout["binary_path"] is not None and binary_data is not None:
+            binary_sha256 = validate_native_executable_data(
+                binary_data,
+                layout["target"],
+                f"{tarball}:package/{layout['binary_path']}",
+            )
+
+        errors: list[str] = []
+        if invalid_paths:
+            errors.append(f"invalid archive paths: {sorted(invalid_paths)}")
+        if non_regular:
+            errors.append(f"non-regular archive entries: {sorted(non_regular)}")
+        if duplicates:
+            errors.append(f"duplicate archive paths: {sorted(duplicates)}")
         if forbidden_hits:
-            problems.append(f"forbidden files present: {forbidden_hits}")
+            errors.append(f"forbidden files present: {forbidden_hits}")
         if unexpected_files:
-            problems.append(f"unexpected files present: {unexpected_files}")
+            errors.append(f"unexpected files present: {unexpected_files}")
         if missing_required:
-            problems.append(f"missing required files: {missing_required}")
-        result["error"] = "; ".join(problems)
-        return result, EXIT_FAILED
-    return result, EXIT_OK
+            errors.append(f"missing required files: {missing_required}")
+        if mode_errors:
+            errors.append(f"unexpected file modes: {sorted(mode_errors)}")
+
+        result: dict[str, Any] = {
+            "ok": not errors,
+            "name": layout["name"],
+            "version": layout["version"],
+            "package_type": layout["package_type"],
+            "target": layout["target"],
+            "size": tarball.stat().st_size,
+            "unpacked_size": unpacked_size,
+            "entry_count": len(members),
+            "files": packed_paths,
+            "missing_required": missing_required,
+            "unexpected_files": unexpected_files,
+            "forbidden_files": forbidden_hits,
+            "native_sha256": binary_sha256,
+        }
+        if errors:
+            result["error"] = "; ".join(errors)
+        return result, (EXIT_OK if not errors else EXIT_FAILED), pkg_data, layout
+
+
+def cmd_pack_check(raw_args: list[str]) -> tuple[dict[str, Any], int]:
+    opts = parse_options(
+        raw_args,
+        value_options=frozenset({"pkg-dir", "package-tarball"}),
+        flag_options=frozenset({"allow-missing-binary"}),
+    )
+    if opts.get("pkg-dir") and opts.get("package-tarball"):
+        raise UsageError("Choose either --pkg-dir or --package-tarball.")
+    if opts.get("package-tarball"):
+        tarball = resolve_package_tarball(str(opts["package-tarball"]))
+        result, code, _pkg_data, _layout = run_tarball_preflight(tarball)
+        result["source"] = "package-tarball"
+        return result, code
+    _target, is_test_target = resolve_target()
+    pkg_dir = resolve_pkg_dir(opts.get("pkg-dir"))
+    result, code, _pkg_data, _layout = run_package_preflight(pkg_dir, is_test_target)
+    result["source"] = "package-directory"
+    return result, code
 
 
 def _run_publish_or_stage(action: str, raw_args: list[str]) -> tuple[dict[str, Any], int]:
     opts = parse_options(
         raw_args,
-        value_options=frozenset({"tag", "otp", "pkg-dir"}),
+        value_options=frozenset({"tag", "pkg-dir", "package-tarball"}),
         flag_options=frozenset({"dry-run", "skip-whoami"}),
     )
+    if opts.get("pkg-dir") and opts.get("package-tarball"):
+        raise UsageError("Choose either --pkg-dir or --package-tarball.")
+    if action == "stage" and opts.get("package-tarball"):
+        raise UsageError("The staged publish command currently requires --pkg-dir.")
     dry_run = bool(opts.get("dry-run"))
     skip_whoami = bool(opts.get("skip-whoami"))
     if skip_whoami and not dry_run:
@@ -1074,34 +1576,40 @@ def _run_publish_or_stage(action: str, raw_args: list[str]) -> tuple[dict[str, A
     tag = opts.get("tag")
     if tag is not None:
         if not NPM_TAG_RE.fullmatch(str(tag)):
-            raise UsageError(f"Invalid dist-tag format: {tag!r}")
-
-    otp = opts.get("otp")
-    if otp is not None:
-        if not re.fullmatch(r"^[0-9]{6,8}$", str(otp)):
-            raise UsageError("Invalid --otp value; expected a 6 to 8 digit numeric code.")
+            raise UsageError("Invalid dist-tag format.")
 
     target, is_test_target = resolve_target()
     registry_origin, is_loopback = resolve_registry_origin(is_test_target)
-    pkg_dir = resolve_pkg_dir(opts.get("pkg-dir"))
-
-    vendor_exe = pkg_dir / "vendor" / "agent-wrapped.exe"
-    if not vendor_exe.is_file() or vendor_exe.stat().st_size == 0:
-        raise UsageError(
-            f"Native binary is missing or empty at {vendor_exe}. Build vendor/agent-wrapped.exe before publishing."
+    package_tarball: Path | None = None
+    if opts.get("package-tarball"):
+        package_tarball = resolve_package_tarball(str(opts["package-tarball"]))
+        package_cwd = package_tarball.parent
+        preflight, preflight_code, _pkg_data, layout = run_tarball_preflight(package_tarball)
+    else:
+        package_cwd = resolve_pkg_dir(opts.get("pkg-dir"))
+        preflight, preflight_code, _pkg_data, layout = run_package_preflight(
+            package_cwd,
+            is_test_target,
         )
+    if preflight_code != EXIT_OK:
+        raise UsageError(f"Package preflight failed: {preflight.get('error', 'validation failed')}")
+    if layout["package_type"] == "native" and package_tarball is None:
+        raise UsageError(
+            "Publish native platform packages from pack-npm .tgz files using --package-tarball."
+        )
+    if action == "stage" and layout["package_type"] != "root":
+        raise UsageError("The staged publish workflow supports the root package only.")
 
-    pkg_data = read_package_json(pkg_dir)
-    pkg_name = str(pkg_data.get("name", "")).strip()
-    pkg_version = str(pkg_data.get("version", "")).strip()
+    pkg_name = layout["name"]
+    pkg_version = layout["version"]
     pkg_scope, pkg_base = split_scoped_package_name(pkg_name)
-
-    npmrc_snap = snapshot_npmrc_paths(pkg_dir)
-    secret = load_token_or_error(target)
+    node_exe, npm_cli_js = resolve_node_and_npm_cli(is_test_target)
+    npmrc_snap = snapshot_npmrc_paths(package_cwd)
+    secret = None if dry_run else load_token_or_error(target)
 
     try:
         whoami_user: str | None = None
-        if not skip_whoami:
+        if secret is not None:
             whoami_user = query_npm_whoami(secret, registry_origin, is_loopback)
             if whoami_user.lower() != pkg_scope.lower():
                 raise UsageError(
@@ -1109,7 +1617,6 @@ def _run_publish_or_stage(action: str, raw_args: list[str]) -> tuple[dict[str, A
                     f"'{whoami_user}'. Run 'npm_publish.cmd whoami --sync-scope' first."
                 )
 
-        node_exe, npm_cli_js = resolve_node_and_npm_cli(is_test_target)
         child_env = build_npm_child_env(
             secret=secret,
             registry_origin=registry_origin,
@@ -1118,6 +1625,15 @@ def _run_publish_or_stage(action: str, raw_args: list[str]) -> tuple[dict[str, A
 
         if action == "stage":
             npm_args = [node_exe, npm_cli_js, "stage", "publish", "--access", "public"]
+        elif package_tarball is not None:
+            npm_args = [
+                node_exe,
+                npm_cli_js,
+                "publish",
+                str(package_tarball),
+                "--access",
+                "public",
+            ]
         else:
             npm_args = [node_exe, npm_cli_js, "publish", "--access", "public"]
 
@@ -1125,15 +1641,13 @@ def _run_publish_or_stage(action: str, raw_args: list[str]) -> tuple[dict[str, A
             npm_args.append("--dry-run")
         if tag is not None:
             npm_args.extend(["--tag", str(tag)])
-        if otp is not None:
-            npm_args.extend(["--otp", str(otp)])
         if is_loopback:
             npm_args.extend(["--registry", registry_origin])
 
         try:
-            proc = subprocess.run(
+            proc = _run_npm(
                 npm_args,
-                cwd=str(pkg_dir),
+                cwd=str(package_cwd),
                 env=child_env,
                 capture_output=True,
                 text=True,
@@ -1154,6 +1668,10 @@ def _run_publish_or_stage(action: str, raw_args: list[str]) -> tuple[dict[str, A
             "tag": tag or "latest",
             "package_name": pkg_name,
             "version": pkg_version,
+            "package_type": layout["package_type"],
+            "target": layout["target"],
+            "native_sha256": preflight["native_sha256"],
+            "source": "package-tarball" if package_tarball is not None else "package-directory",
             "whoami": whoami_user,
             "npm_exit_code": int(proc.returncode),
             "stdout": safe_stdout,

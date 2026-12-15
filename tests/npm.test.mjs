@@ -60,9 +60,10 @@ function success(result) {
   return result.stdout.trim();
 }
 
-function pack(target, binary, outDir = join(work, "packages"), script = packer) {
+function pack(target, binary, outDir = join(work, "packages"), script = packer, gitHead) {
   const args = [script, "--target", target, "--out-dir", outDir];
   if (binary) args.push("--binary", binary);
+  if (gitHead !== undefined) args.push("--git-head", gitHead);
   const info = JSON.parse(success(run(args)));
   const path = join(outDir, info.filename);
   const tgz = readFileSync(path);
@@ -93,6 +94,7 @@ function pack(target, binary, outDir = join(work, "packages"), script = packer) 
   const manifest = JSON.parse(files["package.json"]);
   assert.equal(manifest.name, info.name);
   assert.equal(manifest.version, root.version);
+  assert.equal(manifest.gitHead, gitHead);
   assert.equal(info.glibcRequired, manifest.glibcRequired);
   assert.equal(manifest.license, root.license);
   assert.equal(manifest.scripts, undefined);
@@ -219,6 +221,28 @@ for (const target of targets) {
     assert.deepEqual(files[name], fixture(target));
   });
 }
+
+test("an explicit gitHead is reproducible in the root and all native packages", () => {
+  const sha = createHash("sha1").update("synthetic commit").digest("hex");
+  for (const target of ["root", ...targets]) {
+    const binary = target === "root" ? null : join(work, `git-input-${target}`);
+    if (binary) writeFileSync(binary, fixture(target));
+    const first = pack(target, binary, join(work, "git-head"), packer, sha);
+    assert.equal(pack(target, binary, join(work, "git-repeat"), packer, sha).hash, first.hash);
+  }
+});
+
+test("invalid, missing or repeated --git-head fails before writing an archive", () => {
+  const out = join(work, "invalid-git-head");
+  const sha = "ab".repeat(20);
+  for (const args of [[], [sha.slice(1)], [sha + "a"], [sha.toUpperCase()], ["g".repeat(40)],
+    [" " + sha], [sha, "--git-head", sha]]) {
+    const result = run([packer, "--target", "root", "--out-dir", out, "--git-head", ...args]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--git-head/);
+  }
+  assert.equal(existsSync(out), false);
+});
 
 test("Linux records linked glibc requirements and rejects missing version information", () => {
   const binary = join(work, "relr");
